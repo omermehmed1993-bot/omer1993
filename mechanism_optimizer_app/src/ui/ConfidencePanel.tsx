@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AGGREGATE_LABEL,
+  GOAL_MATCH,
   repeatOptimize,
   toleranceStudy,
   type DesignVar,
@@ -14,7 +15,7 @@ import {
   type ToleranceProgress,
 } from '../core';
 import { Num } from './fields';
-import { AXIS_NAME, fmt, percentChange } from './format';
+import { AXIS_NAME, fmt, percentChange, percentOf } from './format';
 
 /** Runs a generator in short slices so the page stays usable; keeps the last value it yielded. */
 function useSliced<Y>() {
@@ -59,7 +60,6 @@ function useSliced<Y>() {
 
 /** Seeds of the further searches; the run that is already shown used seed 1. */
 const SEEDS = [2, 3, 4, 5];
-const percent = (v: number) => `${(100 * v).toLocaleString('en-US', { maximumFractionDigits: v < 0.1 ? 1 : 0 })} %`;
 
 /**
  * The search repeated from other random starting designs. Shows how many of the searches agree
@@ -88,10 +88,8 @@ export function RepeatCheck(props: {
   const withUnit = (v: number) => (unit ? `${fmt(v)} ${unit}` : fmt(v));
   const n = SEEDS.length + 1; // with the search already shown
   const goal = model.optimization.objective.goal;
-  const better =
-    report && report.best.feasible && Number.isFinite(report.best.objective)
-      ? (goal === 'min' ? shown.objective - report.best.objective : report.best.objective - shown.objective) / Math.max(Math.abs(shown.objective), 1e-12)
-      : 0;
+  // The search shown above is the first of the repeats: how far its goal is behind the best of all of them.
+  const shownBehind = report && report.best.feasible ? report.behind[0] : 0;
 
   return (
     <div className="confidence">
@@ -140,7 +138,7 @@ export function RepeatCheck(props: {
                 ? 'Every search reached the same goal value (within 0.5 %), but not at the same design: several designs are equally good, so the choice between them is free.'
                 : `The searches do not agree: ${n - report.sameGoal} of the ${n} ended at a design that is worse than the best one found. The goal has several local best designs inside the ranges, listed below. Take the best one as a good design, not as the proven best; narrower ranges make the search more repeatable.`}
           </p>
-          {better > 5e-4 && (
+          {shownBehind > GOAL_MATCH && (
             <p className="issue issue-warning">
               One of the other searches found a better design than the one shown above: {withUnit(report.best.objective)} instead of{' '}
               {withUnit(shown.objective)}. It is the first in the list.
@@ -157,7 +155,7 @@ export function RepeatCheck(props: {
                   <th>Design</th>
                   <th className="n">Goal</th>
                   <th className="n">Behind best</th>
-                  <th className="n">Searches ending here</th>
+                  <th className="n">Final answer of</th>
                   <th />
                 </tr>
               </thead>
@@ -169,10 +167,11 @@ export function RepeatCheck(props: {
                     open={open === k}
                     onToggle={() => setOpen(open === k ? null : k)}
                     goal={withUnit(o.design.objective)}
-                    behind={k === 0 ? 'best' : o.behind < 5e-4 ? 'as good' : `${percent(o.behind)} worse`}
-                    ended={`${o.repeats} of ${n}`}
+                    behind={k === 0 ? 'best' : o.behind <= GOAL_MATCH ? 'as good' : `${percentOf(o.behind)} worse`}
+                    ended={o.repeats > 0 ? `${o.repeats} of ${n} searches` : 'none'}
                     coords={vars.map((v, i) => `${props.pointName(v.point)} ${AXIS_NAME[v.axis]} ${fmt(o.design.x[i])}`)}
                     searches={o.searches}
+                    final={o.repeats > 0}
                     onUse={() => props.onUse(o.design.x)}
                   />
                 ))}
@@ -181,8 +180,9 @@ export function RepeatCheck(props: {
           )}
           {report.optima.length > 6 && <p className="hint">and {report.optima.length - 6} more, each worse than these.</p>}
           <p className="hint">
-            Two designs count as the same when every coordinate differs by less than 2 % of its range. {report.evaluations} designs were
-            tried in all.
+            Two designs count as the same when every coordinate differs by less than 2 % of its range, two goals as equally good within
+            0.5 %. Each search is several local searches; the list also holds designs that only a local search closed in on.{' '}
+            {report.evaluations} designs were tried in all.
           </p>
         </>
       )}
@@ -199,6 +199,8 @@ function OptimumRows(props: {
   ended: string;
   coords: string[];
   searches: number;
+  /** Whether a search gave this design as its final answer. */
+  final: boolean;
   onUse: () => void;
 }) {
   return (
@@ -221,7 +223,9 @@ function OptimumRows(props: {
       {props.open && (
         <tr className="detail">
           <td colSpan={5}>
-            {props.coords.join(', ')} mm. {props.searches} local search{props.searches === 1 ? '' : 'es'} closed in on it.
+            {props.coords.join(', ')} mm.{' '}
+            {props.searches > 0 &&
+              `Inside the searches, ${props.searches} local search${props.searches === 1 ? '' : 'es'} closed in on this design${props.final ? '' : ', but each search went on to a better one'}.`}
           </td>
         </tr>
       )}
@@ -326,7 +330,13 @@ export function ToleranceCheck(props: { model: Model; result: SweepResult; unit:
           {report.stuck > 0 && (
             <p className="hint">The figures above are for the {built} builds that move through the whole range.</p>
           )}
-          {opt.constraints.some((_, i) => report.limitBroken[i] > 0) && (
+          {(report.drawnBreaks.some(Boolean) || report.drawnPastStops) && (
+            <p className="issue issue-warning">
+              The design as drawn already {report.drawnBreaks.some(Boolean) ? 'breaks a limit' : 'goes past a travel stop'}
+              {report.drawnBreaks.some(Boolean) && report.drawnPastStops ? ' and goes past a travel stop' : ''}, so builds near it do too.
+            </p>
+          )}
+          {opt.constraints.some((_, i) => report.limitBroken[i] > 0 && !report.drawnBreaks[i]) && (
             <p className="hint">
               A limit that the design as drawn only just meets is easily broken by a build that is a little off. Optimize against a
               tighter limit to keep a margin.
@@ -334,7 +344,8 @@ export function ToleranceCheck(props: { model: Model; result: SweepResult; unit:
           )}
           <p className="hint">
             From the sensitivities alone: ±{withUnit(report.linearRss)} as a typical combined effect, ±{withUnit(report.linearWorst)} if every
-            coordinate is off the worst way. A worst build well beyond that means the goal bends sharply near this design.
+            coordinate is off the worst way. These assume the goal changes in proportion to each error; a worst build well beyond them
+            means it bends sharply near this design, and then only the builds tried count.
           </p>
           {report.drivers.length > 0 && (
             <table className="values sens">

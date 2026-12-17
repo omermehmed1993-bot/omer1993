@@ -20,7 +20,7 @@ export { PRESETS, armPreset, legPreset, gripperPreset, spatialPreset, excavatorP
 export { CLEARANCE_KEY, PIVOT_TRIM, clearanceAt, clearanceSetup, partBars, segmentDistance, type ClearanceSetup } from './clearance';
 export { outlinePoints, skeleton } from './shape';
 export {
-  designIsAllowed,
+  GOAL_MATCH,
   repeatOptimize,
   repeatOptimizeSync,
   toleranceStudy,

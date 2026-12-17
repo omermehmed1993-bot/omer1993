@@ -3,7 +3,7 @@
 // the goal is lost when the points are made within a manufacturing tolerance.
 
 import { mulberry32 } from './math';
-import { aggregate, evaluateDesign, limitMet, optimize, sensitivityOf, type Evaluation, type OptProgress, type Sensitivity } from './optimize';
+import { aggregate, limitMet, optimize, sensitivityOf, type Evaluation, type OptProgress, type Sensitivity } from './optimize';
 import { runSweep } from './solver';
 import type { Model } from './types';
 
@@ -14,7 +14,12 @@ export interface Optimum {
   searches: number;
   /** Repeats (seeds) whose final answer is this design. */
   repeats: number;
-  /** Goal relative to the best design found: 0 is as good, 0.02 is 2 % worse. */
+  /**
+   * Goal relative to the best design found: 0 is as good, 0.02 is 2 % worse.
+   * The difference is taken as a share of the best goal, or of one hundredth
+   * of the starting design's goal where the best is smaller than that, so a
+   * goal driven to nearly zero does not turn rounding noise into percentages.
+   */
   behind: number;
 }
 
@@ -24,8 +29,10 @@ export interface RepeatReport {
   best: Evaluation;
   /** Repeats that ended at the best design (same point coordinates within the match tolerance). */
   sameDesign: number;
-  /** Repeats whose goal is within 0.5 % of the best, wherever they ended. */
+  /** Repeats whose goal is within 0.5 % of the best (see `behind`), wherever they ended. */
   sameGoal: number;
+  /** How far each repeat's goal is behind the best, in the order of `results`: 0 is as good, 0.02 is 2 % worse. */
+  behind: number[];
   /** Distinct designs that searches closed in on and that meet every limit, best first. */
   optima: Optimum[];
   evaluations: number;
@@ -44,7 +51,8 @@ function sameDesign(model: Model, a: number[], b: number[]): boolean {
   return model.optimization.variables.every((v, i) => Math.abs(a[i] - b[i]) <= Math.max(0.02 * Math.abs(v.max - v.min), 0.05));
 }
 
-const GOAL_MATCH = 5e-3;
+/** Two goals this close (as `behind`) count as equally good. */
+export const GOAL_MATCH = 5e-3;
 
 /**
  * Runs the optimizer once per seed and compares where the searches end. The
@@ -64,10 +72,16 @@ export function* repeatOptimize(model: Model, seeds: number[] = [1, 2, 3, 4, 5],
   let budget = 0;
   const given = first ? 1 : 0;
   const repeats = seeds.length + given;
+  if (first && first.best.x.length !== model.optimization.variables.length) {
+    throw new Error('The finished search handed in is not a search of this model.');
+  }
+  // what the goal was before any search, as a measure of its size
+  let startGoal = first && Number.isFinite(first.initial.objective) ? Math.abs(first.initial.objective) : 0;
   if (first) {
     results.push(first.best);
     ends.push(...first.ends.filter((e) => e.converged).map((e) => e.design));
     evaluations = first.evaluations;
+    budget = first.evaluations * repeats; // a search uses about as many designs as the one before it
   }
   for (let k = 0; k < seeds.length; k++) {
     const it = optimize(model, seeds[k]);
@@ -76,20 +90,24 @@ export function* repeatOptimize(model: Model, seeds: number[] = [1, 2, 3, 4, 5],
       const r = it.next();
       evaluations += r.value.evaluations - before;
       before = r.value.evaluations;
-      if (k === 0) budget = r.value.budget * repeats;
+      if (k === 0 && !first) budget = r.value.budget * repeats;
+      if (Number.isFinite(r.value.initial.objective)) startGoal = Math.max(startGoal, Math.abs(r.value.initial.objective));
       if (r.done) {
+        if (k === 0 && !first) budget = evaluations * repeats;
         results.push(r.value.best);
         ends.push(...r.value.ends.filter((e) => e.converged).map((e) => e.design));
         break;
       }
-      yield { repeat: k + given, repeats, evaluations, budget, report: null };
+      yield { repeat: k + given, repeats, evaluations, budget: Math.max(budget, evaluations), report: null };
     }
   }
   const order = (a: Evaluation, b: Evaluation) => (a.feasible !== b.feasible ? (a.feasible ? -1 : 1) : a.cost - b.cost);
   const best = [...results].sort(order)[0];
+  // Without a usable starting design, the largest goal any repeat ended at stands for the goal's size.
+  const goalSize = startGoal > 0 ? startGoal : Math.max(0, ...results.map((r) => (Number.isFinite(r.objective) ? Math.abs(r.objective) : 0)));
   const behindOf = (e: Evaluation): number => {
     if (!Number.isFinite(e.objective) || !Number.isFinite(best.objective)) return Infinity;
-    const scale = Math.max(Math.abs(best.objective), 1e-12);
+    const scale = Math.max(Math.abs(best.objective), 0.01 * goalSize, 1e-12);
     return ((goal === 'min' ? e.objective - best.objective : best.objective - e.objective) / scale);
   };
   // Group the final answers and the ends of all local searches into distinct designs, best first. The
@@ -111,7 +129,9 @@ export function* repeatOptimize(model: Model, seeds: number[] = [1, 2, 3, 4, 5],
     results,
     best,
     sameDesign: results.filter((r) => r.feasible === best.feasible && sameDesign(model, r.x, best.x)).length,
-    sameGoal: results.filter((r) => r.feasible === best.feasible && Math.abs(behindOf(r)) <= GOAL_MATCH).length,
+    // a repeat that ended at the best design reached its goal, whatever the last digits say
+    sameGoal: results.filter((r) => r.feasible === best.feasible && (Math.abs(behindOf(r)) <= GOAL_MATCH || sameDesign(model, r.x, best.x))).length,
+    behind: results.map((r) => (r.feasible === best.feasible ? Math.max(0, behindOf(r)) : Infinity)),
     optima,
     evaluations,
   };
@@ -142,6 +162,10 @@ export interface ToleranceReport {
   stuck: number;
   /** Per limit, the builds that break it. */
   limitBroken: number[];
+  /** Per limit, whether the design as drawn already breaks it. */
+  drawnBreaks: boolean[];
+  /** Whether the design as drawn goes past a travel stop. */
+  drawnPastStops: boolean;
   pastStops: number;
   /** First-order estimates from the sensitivities: every coordinate off the worst way, and the root sum of squares. */
   linearWorst: number;
@@ -160,13 +184,15 @@ export interface ToleranceProgress {
  * What the goal becomes when every point coordinate is off by up to
  * `tolerance` mm. Half of the sampled builds have every coordinate at one end
  * of its tolerance (these find the worst cases), the other half are spread
- * evenly inside it. The same seed gives the same builds.
+ * evenly inside it. The same seed gives the same builds. At least two builds
+ * are tried.
  */
 export function* toleranceStudy(model: Model, tolerance: number, samples = 200, seed = 7): Generator<ToleranceProgress, ToleranceReport> {
   const opt = model.optimization;
   const { metric, aggregate: agg, goal } = opt.objective;
-  const tol = Math.abs(tolerance);
-  const count = Math.max(2, Math.round(samples));
+  const tol = Number.isFinite(tolerance) ? Math.abs(tolerance) : 0;
+  // at least one build of each kind; a sample count that is not a number means the usual 200
+  const count = Math.max(2, Number.isFinite(samples) ? Math.round(samples) : 200);
   const total = count + 3 * model.points.length;
   let done = 0;
 
@@ -242,6 +268,8 @@ export function* toleranceStudy(model: Model, tolerance: number, samples = 200, 
     ok,
     stuck,
     limitBroken,
+    drawnBreaks: opt.constraints.map((con) => !limitMet(aggregate(nominalRun, con.metric, con.aggregate), con.op, con.limit)),
+    drawnPastStops: nominalRun.travel.some((t) => t.count > 0),
     pastStops,
     linearWorst,
     linearRss,
@@ -257,10 +285,4 @@ export function toleranceStudySync(model: Model, tolerance: number, samples?: nu
     const r = it.next();
     if (r.done) return r.value;
   }
-}
-
-/** Whether a design as drawn meets its limits and stops (for showing next to a tolerance report). */
-export function designIsAllowed(model: Model): boolean {
-  const x = model.optimization.variables.map((v) => model.points.find((p) => p.id === v.point)?.pos[v.axis] ?? 0);
-  return evaluateDesign(model, x, 1).feasible;
 }

@@ -20,6 +20,7 @@ export function percentChange(before: number, after: number): string {
   const p = ((after - before) / Math.abs(before)) * 100;
   const a = Math.abs(p);
   const digits = a < 10 ? 1 : 0;
+  if (a < 0.05) return '0%'; // would read "−0.0%"
   return `${p > 0 ? '+' : '−'}${groupThousands(a.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits }))}%`;
 }
 
@@ -31,4 +32,11 @@ export function uid(prefix: string, taken: Iterable<string>): string {
     const id = `${prefix}${i}`;
     if (!used.has(id)) return id;
   }
+}
+
+/** A share as a percentage without sign: 0.096 reads "9.6%". */
+export function percentOf(share: number): string {
+  if (!Number.isFinite(share)) return '–';
+  const p = 100 * share;
+  return `${groupThousands(p.toLocaleString('en-US', { maximumFractionDigits: p < 10 ? 1 : 0 }))}%`;
 }

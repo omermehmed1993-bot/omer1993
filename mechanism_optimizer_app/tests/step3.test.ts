@@ -1,10 +1,12 @@
 import { describe, expect, test } from 'vitest';
 import {
   CLEARANCE_KEY,
+  GOAL_MATCH,
   GROUND,
   armPreset,
   optimize,
   optimizeSync,
+  repeatOptimize,
   repeatOptimizeSync,
   toleranceStudySync,
   type Model,
@@ -139,26 +141,74 @@ describe('a finished search handed to the repeats', () => {
   }, 120000);
 });
 
-describe('goal under a manufacturing tolerance', () => {
-  /** A level arm on a motor with a weight at the tip, held in one position: torque = force x (tip x - hinge x). */
-  function lever(limit?: number): Model {
-    return {
-      name: 'lever',
-      points: [{ id: 'O', name: 'Hinge', pos: [0, 0, 0] }, { id: 'T', name: 'Tip', pos: [600, 0, 0] }],
-      bodies: [{ id: GROUND, name: 'Ground', mass: 0 }, { id: 'arm', name: 'Arm', mass: 0 }],
-      joints: [{ id: 'h', name: 'Hinge', type: 'revolute', bodyA: GROUND, bodyB: 'arm', point: 'O', axis: [0, 1, 0], motor: true }],
-      links: [],
-      loads: [{ id: 'f', name: 'Weight', body: 'arm', point: 'T', force: [0, 0, -100] }],
-      gravity: [0, 0, 0],
-      sweep: { driver: { kind: 'joint', id: 'h' }, from: 0, to: 0, steps: 1 },
-      optimization: {
-        variables: [],
-        objective: { metric: 'motor:h', aggregate: 'peak', goal: 'min' },
-        constraints: limit === undefined ? [] : [{ metric: 'motor:h', aggregate: 'peak', op: '<=', limit }],
-      },
-    };
+/** A level arm on a motor with a weight at the tip, held in one position: torque = force x (tip x - hinge x). */
+function lever(limit?: number): Model {
+  return {
+    name: 'lever',
+    points: [{ id: 'O', name: 'Hinge', pos: [0, 0, 0] }, { id: 'T', name: 'Tip', pos: [600, 0, 0] }],
+    bodies: [{ id: GROUND, name: 'Ground', mass: 0 }, { id: 'arm', name: 'Arm', mass: 0 }],
+    joints: [{ id: 'h', name: 'Hinge', type: 'revolute', bodyA: GROUND, bodyB: 'arm', point: 'O', axis: [0, 1, 0], motor: true }],
+    links: [],
+    loads: [{ id: 'f', name: 'Weight', body: 'arm', point: 'T', force: [0, 0, -100] }],
+    gravity: [0, 0, 0],
+    sweep: { driver: { kind: 'joint', id: 'h' }, from: 0, to: 0, steps: 1 },
+    optimization: {
+      variables: [],
+      objective: { metric: 'motor:h', aggregate: 'peak', goal: 'min' },
+      constraints: limit === undefined ? [] : [{ metric: 'motor:h', aggregate: 'peak', op: '<=', limit }],
+    },
+  };
+}
+
+describe('a best goal of nearly nothing', () => {
+  /** The lever with the tip free to slide along the arm: the best place is on the hinge, where the torque is zero. */
+  function freeTip(): Model {
+    const model = lever();
+    model.optimization.variables = [{ point: 'T', axis: 0, min: -300, max: 600 }];
+    return model;
   }
 
+  test('searches that all end at zero torque are reported as agreeing, not as far apart', () => {
+    const report = repeatOptimizeSync(freeTip(), [1, 2, 3]);
+    // 100 N at 0 mm: every search gets within rounding of no torque at all
+    expect(Math.abs(report.best.objective)).toBeLessThan(0.01);
+    for (const r of report.results) expect(Math.abs(r.objective)).toBeLessThan(0.05);
+    // measured against the 60 N·m the search started from, not against the tiny best value
+    for (const b of report.behind) expect(b).toBeLessThanOrEqual(GOAL_MATCH);
+    expect(report.sameGoal).toBe(3);
+    for (const o of report.optima) {
+      expect(Number.isFinite(o.behind)).toBe(true);
+      expect(o.behind).toBeLessThan(1.5);
+    }
+  }, 120000);
+
+  test('a finished search of another model is refused', () => {
+    const first = optimizeRun(freeTip(), 1);
+    const other = ballAndBars(650, -700);
+    other.optimization.variables.push({ point: 'T', axis: 0, min: 500, max: 700 });
+    expect(() => repeatOptimizeSync(other, [2], first)).toThrow(/not a search of this model/);
+  }, 120000);
+
+  test('the work still to do never shrinks below the work done', () => {
+    const model = freeTip();
+    let last = 0;
+    let top = 0;
+    // with a finished search handed in, as the page does, its size is the yardstick for the others
+    const it = repeatOptimize(model, [2, 3], optimizeRun(model, 1));
+    for (;;) {
+      const r = it.next();
+      if (r.done) break;
+      expect(r.value.budget).toBeGreaterThanOrEqual(r.value.evaluations);
+      expect(r.value.evaluations).toBeGreaterThanOrEqual(last);
+      last = r.value.evaluations;
+      top = Math.max(top, r.value.budget);
+    }
+    // the estimate is of the same size as the work it turned out to be, not several times more
+    expect(top).toBeLessThan(2.5 * last);
+  }, 120000);
+});
+
+describe('goal under a manufacturing tolerance', () => {
   test('lever: worst case, spread and the coordinates that matter follow from torque = force x arm', () => {
     const report = toleranceStudySync(lever(), 0.5, 200);
     expect(report.nominal).toBeCloseTo(60, 9);
@@ -189,6 +239,21 @@ describe('goal under a manufacturing tolerance', () => {
     const exact = toleranceStudySync(lever(60.05), 0, 20);
     expect(exact.worst).toBeCloseTo(60, 9);
     expect(exact.ok).toBe(20);
+  });
+
+  test('a design that already breaks its limit as drawn is flagged, and unusual inputs are tamed', () => {
+    const broken = toleranceStudySync(lever(59.9), 0.5, 40);
+    expect(broken.drawnBreaks).toEqual([true]);
+    expect(broken.drawnPastStops).toBe(false);
+    const fine = toleranceStudySync(lever(60.05), 0.5, 40);
+    expect(fine.drawnBreaks).toEqual([false]);
+    // a tolerance that is not a number is no tolerance; a sample count that is not a number is the usual 200
+    const odd = toleranceStudySync(lever(), NaN, NaN);
+    expect(odd.tolerance).toBe(0);
+    expect(odd.samples).toBe(200);
+    expect(odd.worst).toBeCloseTo(60, 9);
+    expect(toleranceStudySync(lever(), -0.5, 1).samples).toBe(2);
+    expect(toleranceStudySync(lever(), -0.5, 1).tolerance).toBe(0.5);
   });
 
   test('a maximised goal is judged on its low side', () => {

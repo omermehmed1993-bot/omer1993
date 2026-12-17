@@ -783,3 +783,13 @@ button.link {
   text-decoration: underline;
   text-underline-offset: 2px;
 }
+
+/* a chip with a long text wraps inside a narrow panel instead of widening the page */
+.chip {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.chip::before {
+  flex: none;
+}

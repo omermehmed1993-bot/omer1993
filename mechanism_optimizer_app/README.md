@@ -304,5 +304,6 @@ lever arm). `tests/dynamics.test.ts` covers the building blocks.
   10 % apart. Use the repeat check and take the best design it lists.
 - The tolerance study moves every point independently and by the same amount.
   It does not know which points are machined in one setup, and it samples 200
-  builds, so a rare worst case can be missed; the first-order figures next to
-  it give the bound if every coordinate is off the worst way.
+  builds, so a rare worst case can be missed. The first-order figures next to
+  it show what the sensitivities alone predict; they hold only while the goal
+  changes in proportion to each error.
