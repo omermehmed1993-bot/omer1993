@@ -247,6 +247,16 @@ export function* optimize(model: Model, seed = 1): Generator<OptProgress, OptPro
       }
     }
   }
+
+  // Prefer round coordinates (0.01 mm, then 0.001 mm) when they are as good.
+  for (const grid of [100, 1000]) {
+    const rounded = evaluateDesign(model, clamp(best.x.map((v) => Math.round(v * grid) / grid)), objScale);
+    evaluations++;
+    if (rounded.feasible === best.feasible && rounded.cost <= best.cost + 1e-4 * Math.max(1, Math.abs(best.cost))) {
+      best = rounded;
+      break;
+    }
+  }
   return progress(true);
 }
 

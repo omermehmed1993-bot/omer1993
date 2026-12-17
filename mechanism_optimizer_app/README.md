@@ -1,0 +1,105 @@
+# Mechanism point optimizer
+
+A browser tool for robot mechanism design. You describe a mechanism by its 3D
+points, bodies, joints, rods, actuators and loads. The tool moves it through a
+range of motion, reports the actuator forces and joint reactions at every
+position, and then moves chosen points inside bounds to improve a force.
+
+This is a first prototype. It has no CAD import or export yet: points are typed
+in.
+
+## Run it
+
+```bash
+npm install
+```
+
+```bash
+npm run dev
+```
+
+Other commands:
+
+| Command | Does |
+| --- | --- |
+| `npm test` | runs the solver tests |
+| `npm run build` | type-checks and writes one self-contained `dist/index.html` |
+
+## How a model is described
+
+Units are mm, N and kg. Z points up.
+
+| Item | Meaning |
+| --- | --- |
+| Point | a named 3D position in the pose the mechanism is drawn in |
+| Body | a rigid part; Ground is the fixed one. Mass and a centre-of-mass point are optional |
+| Joint | hinge, ball, slider, slide-and-turn or rigid, between two bodies at a point. A hinge or slider can be a motor |
+| Rod | a fixed-length member that only pushes or pulls along its length |
+| Linear actuator | the same, but its length can change and its force is reported |
+| Load | a force on a body at a point. Body weight is added from mass and gravity |
+
+The range of motion is set by choosing one hinge angle, slider travel or
+actuator extension and a start and end value, measured from the drawn pose. If
+the chosen joint is not a motor, the actuator that has to move with it is found
+automatically and supplies the effort; other actuators and motors hold their
+position.
+
+## What it computes
+
+- **Freedoms of motion**, from the rank of the constraint equations, so
+  mechanisms with repeated constraints (for example two hinges on one axis) are
+  counted correctly.
+- **Position** at every step, by solving the joint constraints in 3D.
+- **Static force balance** at every step: actuator and motor effort, rod forces,
+  joint reaction forces and moments. Inertia is not included, so the results
+  are for slow motion or holding a pose.
+- **Optimization**: chosen point coordinates are moved inside their ranges to
+  minimize or maximize a summary of any computed quantity (largest magnitude,
+  average, range, value at the start or end, and others), subject to limits on
+  other quantities such as an actuator's stroke ratio.
+- **Sensitivity**: how much the goal changes per mm for every point coordinate.
+
+## Layout of the code
+
+| Path | Contents |
+| --- | --- |
+| `src/core/types.ts` | model and result types |
+| `src/core/solver.ts` | constraints, position solve, force balance, sweep |
+| `src/core/optimize.ts` | goal and limit evaluation, the optimizer, sensitivities |
+| `src/core/presets.ts` | four example mechanisms |
+| `src/ui/` | React interface: model tables, 3D view, chart, panels |
+| `tests/core.test.ts` | solver tests |
+
+The core has no browser dependencies and can be used from a script:
+
+```ts
+import { armPreset, runSweep, optimizeSync } from './src/core';
+
+const model = armPreset();
+const sweep = runSweep(model);
+const best = optimizeSync(model).best;
+```
+
+## How the solver is checked
+
+The tests compare the solver with independent calculations:
+
+- the actuator force of the arm example against moment divided by lever arm;
+- for every example, the work done by actuators between neighbouring positions
+  against the work taken by the loads;
+- the constraint derivatives against finite differences;
+- a four-bar built from four hinges against the same four-bar built with a rod;
+- the optimizer reaching the same answer from different starting designs.
+
+## Known limits
+
+- Forces are static. There is no inertia, friction or contact.
+- One quantity is moved through its range at a time.
+- When constraints repeat each other, actuator forces are still exact, but the
+  split of reaction forces between the joints involved is one of several
+  possible answers. The tool says when this applies.
+- Near a locked (toggle) position the mechanism can switch to its other
+  assembly; watch the 3D view when forces spike.
+- The optimizer is a global sampling followed by local searches. It is
+  repeatable and was consistent on the examples, but it does not prove that a
+  result is the global best.

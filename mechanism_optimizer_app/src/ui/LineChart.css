@@ -1,0 +1,53 @@
+.lc {
+  position: relative;
+  width: 100%;
+  font-family: var(--font);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  outline: none;
+  border-radius: 4px;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.lc:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.lc-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  height: 18px;
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.lc-title {
+  color: var(--ink);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lc-key {
+  color: var(--muted);
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+.lc-key svg {
+  display: block;
+}
+.lc svg.lc-svg {
+  display: block;
+  touch-action: pan-y;
+  cursor: crosshair;
+}
+.lc text {
+  font-family: var(--font);
+  font-variant-numeric: tabular-nums;
+}

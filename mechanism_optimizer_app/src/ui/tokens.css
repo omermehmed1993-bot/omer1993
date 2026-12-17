@@ -1,0 +1,82 @@
+/* Layout idea: a one-screen CAD workspace. Model tables on the left, the 3D
+   view in the middle as the centrepiece, motion and optimisation on the right. */
+:root {
+  --paper: #e9edf1; /* workspace background, cool drafting grey */
+  --panel: #f9fafb; /* side panels */
+  --inset: #eef1f4; /* inputs, table stripes, chart plot area */
+  --ink: #15202b; /* text */
+  --muted: #586675; /* secondary text */
+  --line: #c9d1d9; /* rules and borders */
+  --accent: #2148c0; /* layout-dye blue: actuators, selection, primary actions */
+  --accent-soft: #dfe6fb; /* tint of the accent for selected rows */
+  --on-accent: #ffffff;
+  --load: #c2410c; /* applied forces */
+  --good: #1b7a4b;
+  --warn: #9a5b00;
+  --crit: #b3261e;
+  --stage: #dfe5eb; /* 3D view background */
+  --stage-grid: #c3ccd6;
+  /* one colour per moving body, in order */
+  --body-1: #2f6f8f;
+  --body-2: #8a5a16;
+  --body-3: #6d4aa3;
+  --body-4: #2e7d5b;
+  --body-5: #a33d5c;
+  --body-6: #4f5d75;
+  --ground: #6b7785; /* fixed body and its anchors */
+  --font: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-display: 'IBM Plex Sans Condensed', 'IBM Plex Sans', system-ui, sans-serif;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --paper: #111922;
+    --panel: #17212c;
+    --inset: #1e2a37;
+    --ink: #e3e9ef;
+    --muted: #94a3b3;
+    --line: #2d3b4a;
+    --accent: #7ea3ff;
+    --accent-soft: #23335c;
+    --on-accent: #0c1524;
+    --load: #ff9259;
+    --good: #5fcf96;
+    --warn: #e6b04f;
+    --crit: #ff8a80;
+    --stage: #0e151d;
+    --stage-grid: #253342;
+    --body-1: #6fb7d9;
+    --body-2: #d9a555;
+    --body-3: #b79cf0;
+    --body-4: #6fcf9f;
+    --body-5: #ef8fae;
+    --body-6: #a9b6cc;
+    --ground: #8593a3;
+    color-scheme: dark;
+  }
+}
+:root[data-theme='dark'] {
+  --paper: #111922;
+  --panel: #17212c;
+  --inset: #1e2a37;
+  --ink: #e3e9ef;
+  --muted: #94a3b3;
+  --line: #2d3b4a;
+  --accent: #7ea3ff;
+  --accent-soft: #23335c;
+  --on-accent: #0c1524;
+  --load: #ff9259;
+  --good: #5fcf96;
+  --warn: #e6b04f;
+  --crit: #ff8a80;
+  --stage: #0e151d;
+  --stage-grid: #253342;
+  --body-1: #6fb7d9;
+  --body-2: #d9a555;
+  --body-3: #b79cf0;
+  --body-4: #6fcf9f;
+  --body-5: #ef8fae;
+  --body-6: #a9b6cc;
+  --ground: #8593a3;
+  color-scheme: dark;
+}
