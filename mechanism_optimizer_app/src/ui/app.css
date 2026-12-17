@@ -602,6 +602,9 @@ select {
   color: var(--good);
   font-weight: 600;
 }
+.headline .delta-plain {
+  color: var(--muted);
+}
 
 /* ---------- narrow screens: stack ---------- */
 @media (max-width: 1100px) {
@@ -640,4 +643,43 @@ select {
 /* limits: let the quantity name keep enough room to be read */
 .row-wrap .grow {
   flex-basis: 170px;
+}
+
+/* travel stops, notes on not-unique values, dead centre and suggested joint changes */
+.field-row > .row-problem,
+.row-wrap > .row-problem {
+  flex-basis: 100%;
+}
+.num::placeholder {
+  color: var(--muted);
+  opacity: 0.7;
+}
+.tag-muted {
+  color: var(--muted);
+  cursor: help;
+}
+.values td.is-past {
+  color: var(--warn);
+  font-weight: 600;
+}
+.readout-warn {
+  color: var(--warn);
+  margin-left: 6px;
+}
+.callout {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: 0 4px 4px 0;
+  background: var(--inset);
+}
+.callout p {
+  margin: 0;
+}
+.stops-note {
+  margin: 4px 0 0;
 }

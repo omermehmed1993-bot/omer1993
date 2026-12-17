@@ -221,6 +221,76 @@ export function rankByElimination(M: ArrayLike<number>, m: number, n: number, to
 }
 
 /** Wraps an angle to (-pi, pi]. */
+/**
+ * Marks the rows of an m x n matrix that take part in a linear dependency
+ * between rows, that is, rows that can be written as a combination of others.
+ * For a constraint Jacobian these are the constraints whose forces are not
+ * unique. Gaussian elimination with complete pivoting, carrying the row
+ * combinations along.
+ */
+export function dependentRows(M: ArrayLike<number>, m: number, n: number, tol = 1e-9): boolean[] {
+  const out = new Array<boolean>(m).fill(false);
+  if (m === 0) return out;
+  const A = new Float64Array(m * n);
+  for (let i = 0; i < m * n; i++) A[i] = M[i];
+  const T = new Float64Array(m * m); // T * M = A, up to the column swaps
+  for (let i = 0; i < m; i++) T[i * m + i] = 1;
+  let rank = 0;
+  let first = 0;
+  const lim = Math.min(m, n);
+  for (let k = 0; k < lim; k++) {
+    let big = 0;
+    let pr = k;
+    let pc = k;
+    for (let i = k; i < m; i++) {
+      for (let j = k; j < n; j++) {
+        const v = Math.abs(A[i * n + j]);
+        if (v > big) {
+          big = v;
+          pr = i;
+          pc = j;
+        }
+      }
+    }
+    if (k === 0) first = big;
+    if (big === 0 || big <= tol * first) break;
+    if (pr !== k) {
+      for (let j = 0; j < n; j++) {
+        const t = A[k * n + j];
+        A[k * n + j] = A[pr * n + j];
+        A[pr * n + j] = t;
+      }
+      for (let j = 0; j < m; j++) {
+        const t = T[k * m + j];
+        T[k * m + j] = T[pr * m + j];
+        T[pr * m + j] = t;
+      }
+    }
+    if (pc !== k) {
+      for (let i = 0; i < m; i++) {
+        const t = A[i * n + k];
+        A[i * n + k] = A[i * n + pc];
+        A[i * n + pc] = t;
+      }
+    }
+    const piv = A[k * n + k];
+    for (let i = k + 1; i < m; i++) {
+      const f = A[i * n + k] / piv;
+      if (f === 0) continue;
+      for (let j = k; j < n; j++) A[i * n + j] -= f * A[k * n + j];
+      for (let j = 0; j < m; j++) T[i * m + j] -= f * T[k * m + j];
+    }
+    rank++;
+  }
+  // Rows rank..m-1 of A are zero: the matching rows of T are combinations of the original rows that vanish.
+  for (let i = rank; i < m; i++) {
+    let top = 0;
+    for (let j = 0; j < m; j++) top = Math.max(top, Math.abs(T[i * m + j]));
+    for (let j = 0; j < m; j++) if (Math.abs(T[i * m + j]) > 1e-7 * top) out[j] = true;
+  }
+  return out;
+}
+
 export function wrapAngle(a: number): number {
   let x = a % (2 * Math.PI);
   if (x > Math.PI) x -= 2 * Math.PI;

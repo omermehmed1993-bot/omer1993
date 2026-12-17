@@ -131,7 +131,7 @@ describe('randomly generated mechanisms obey the same physical laws', () => {
     // The extra rod can lock the very motion that was chosen to be moved; that must be reported, not hidden.
     if (errors.length > 0) {
       expect(model.links.some((l) => l.kind === 'rod')).toBe(true);
-      expect(errors.map((e) => e.message).join()).toContain('cannot change in the drawn position');
+      expect(errors.map((e) => e.message).join()).toContain('cannot change: the joints and rods hold it fixed');
       expect(res.steps).toEqual([]);
       return;
     }

@@ -17,7 +17,10 @@ import {
 } from '../core';
 import { Num, Pick, RemoveButton, type Option } from './fields';
 import { AXIS_NAME, fmt, percentChange } from './format';
-import { seriesOptions } from './MotionPanel';
+import { seriesOptions, stopsText } from './MotionPanel';
+
+const NOT_UNIQUE_HERE =
+  'This value is one of several possible answers in this model, so it cannot be used here. See the note under Motion and forces.';
 
 type Update = (fn: (m: Model) => Model) => void;
 
@@ -100,6 +103,12 @@ export function OptimizePanel(props: {
     return null;
   });
   const blocking = rowProblems.filter((p) => p?.block).length;
+  // A goal or limit on a value that is not unique cannot be optimized: the solver picks one answer of many.
+  const notUnique = new Set(result.analysis?.notUnique ?? []);
+  const goalNotUnique = notUnique.has(opt.objective.metric);
+  const limitsNotUnique = opt.constraints.filter((c) => notUnique.has(c.metric)).length;
+  const ambiguous = (goalNotUnique ? 1 : 0) + limitsNotUnique;
+  const hasStops = result.travel.length > 0;
   const usedVars = opt.variables.filter((_, i) => !rowProblems[i]);
 
   const start = () => {
@@ -134,7 +143,7 @@ export function OptimizePanel(props: {
 
   const objectiveNow = aggregate(result, opt.objective.metric, opt.objective.aggregate);
   const metricKnown = result.series.some((s) => s.key === opt.objective.metric);
-  const canRun = result.ok && usedVars.length > 0 && blocking === 0 && Number.isFinite(objectiveNow);
+  const canRun = result.ok && usedVars.length > 0 && blocking === 0 && ambiguous === 0 && Number.isFinite(objectiveNow);
   const whyNot = !result.ok
     ? 'Fix the problems listed under Motion first: the mechanism has to reach its whole range with the loads held.'
     : opt.variables.length === 0
@@ -143,7 +152,9 @@ export function OptimizePanel(props: {
         ? `Fix the coordinate${blocking === 1 ? '' : 's'} marked above first.`
         : usedVars.length === 0
           ? 'Add at least one coordinate the optimizer may move.'
-          : !Number.isFinite(objectiveNow)
+          : ambiguous > 0
+            ? `Choose another quantity for the ${goalNotUnique && limitsNotUnique > 0 ? 'goal and the limits' : goalNotUnique ? 'goal' : limitsNotUnique === 1 ? 'limit' : 'limits'} marked above: ${ambiguous === 1 ? 'its value is' : 'their values are'} not unique in this model.`
+            : !Number.isFinite(objectiveNow)
             ? 'Choose a quantity to improve.'
             : '';
   const reached = result.steps.filter((st) => st.ok).length;
@@ -156,6 +167,10 @@ export function OptimizePanel(props: {
   // Below 0.05 % the change is noise, not an improvement.
   const improved =
     done && done.best.feasible && done.best !== done.initial && (!done.initial.feasible || !done.initial.reachable || relChange >= 5e-4);
+  // A design that was not allowed can have a better goal than the best allowed one: that is not a gain.
+  const worse =
+    !!done &&
+    (opt.objective.goal === 'min' ? done.best.objective > done.initial.objective : done.best.objective < done.initial.objective);
   const ratio = done ? Math.abs(done.best.objective) / Math.abs(done.initial.objective) : 1;
   const extreme = !!improved && Number.isFinite(ratio) && ratio > 0 && (ratio > 100 || ratio < 0.01);
   const objUnit = unitFor(opt.objective.metric, opt.objective.aggregate);
@@ -246,6 +261,10 @@ export function OptimizePanel(props: {
         {!opt.objective.metric || (!metricKnown && result.series.length > 0) ? (
           <p className="now now-missing">
             Choose a quantity to improve.{opt.objective.metric ? ' The one chosen before is no longer in the model.' : ''}
+          </p>
+        ) : goalNotUnique ? (
+          <p className="row-problem" role="status">
+            {NOT_UNIQUE_HERE}
           </p>
         ) : (
           <p className="now">
@@ -363,11 +382,18 @@ export function OptimizePanel(props: {
                   onChange={(v) => set({ op: v as '<=' | '>=' })}
                 />
                 <Num label="Limit value" hint value={c.limit} step={0.1} onChange={(limit) => set({ limit })} />
-                <span className={`chip ${met ? 'chip-good' : 'chip-crit'}`}>now {withUnit(now, unitFor(c.metric, c.aggregate))}</span>
+                <span className={`chip ${notUnique.has(c.metric) ? '' : met ? 'chip-good' : 'chip-crit'}`}>
+                  now {withUnit(now, unitFor(c.metric, c.aggregate))}
+                </span>
                 <RemoveButton
                   label="Remove this limit"
                   onClick={() => setOpt((o) => ({ ...o, constraints: o.constraints.filter((_, k) => k !== i) }))}
                 />
+                {notUnique.has(c.metric) && (
+                  <p className="row-problem" role="status">
+                    {NOT_UNIQUE_HERE}
+                  </p>
+                )}
               </li>
             );
           })}
@@ -386,6 +412,18 @@ export function OptimizePanel(props: {
         >
           Add limit
         </button>
+        {hasStops && (
+          <>
+            <p className="hint stops-note">Travel stops set on joints and actuators are always respected.</p>
+            <ul className="chips" aria-label="Travel stops">
+              {result.travel.map((t) => (
+                <li key={t.key} className={`chip ${t.count > 0 ? 'chip-warn' : 'chip-good'}`}>
+                  {t.label}: {fmt(t.low)} to {fmt(t.high)} {t.unit}, {stopsText(t)}
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
       </section>
 
       <section className="block">
@@ -426,7 +464,7 @@ export function OptimizePanel(props: {
                 <p className="headline">
                   {labelOf(opt.objective.metric)}, {AGGREGATE_LABEL[opt.objective.aggregate]}:{' '}
                   <span className="was">{fmt(done.initial.objective)}</span> to <strong>{fmt(done.best.objective)}</strong> {objUnit}{' '}
-                  <span className="delta">{percentChange(done.initial.objective, done.best.objective)}</span>
+                  <span className={worse ? 'delta delta-plain' : 'delta'}>{percentChange(done.initial.objective, done.best.objective)}</span>
                 </p>
                 {extreme && (
                   <p className="issue issue-warning">
@@ -435,7 +473,10 @@ export function OptimizePanel(props: {
                   </p>
                 )}
                 {!done.initial.feasible && done.initial.reachable && (
-                  <p className="hint">The starting design did not meet every limit, so the comparison is with a design that was not allowed.</p>
+                  <p className="hint">
+                    The starting design did not meet every limit{done.initial.pastStops > 0 ? ' or went past a travel stop' : ''}, so the
+                    comparison is with a design that was not allowed.
+                  </p>
                 )}
                 <table className="values">
                   <thead>
@@ -463,8 +504,13 @@ export function OptimizePanel(props: {
                     })}
                   </tbody>
                 </table>
-                {opt.constraints.length > 0 && (
+                {(opt.constraints.length > 0 || hasStops) && (
                   <ul className="chips">
+                    {hasStops && (
+                      <li className={`chip ${done.best.pastStops === 0 ? 'chip-good' : 'chip-crit'}`}>
+                        {done.best.pastStops === 0 ? 'Travel stops respected' : `Past a travel stop at ${done.best.pastStops} positions`}
+                      </li>
+                    )}
                     {opt.constraints.map((c, i) => {
                       const u = unitFor(c.metric, c.aggregate);
                       return (
@@ -492,7 +538,9 @@ export function OptimizePanel(props: {
               </p>
             ) : (
               <p className="issue issue-warning">
-                No design inside the ranges reaches the whole range of motion and meets every limit. Widen a range or relax a limit.
+                {hasStops
+                  ? `No design inside the ranges reaches the whole range of motion, meets every limit and stays within the travel stops${done.best.pastStops > 0 ? ` (the best one found passes a stop at ${done.best.pastStops} position${done.best.pastStops === 1 ? '' : 's'})` : ''}. Widen a range, relax a limit or move a travel stop.`
+                  : 'No design inside the ranges reaches the whole range of motion and meets every limit. Widen a range or relax a limit.'}
               </p>
             )}
           </div>

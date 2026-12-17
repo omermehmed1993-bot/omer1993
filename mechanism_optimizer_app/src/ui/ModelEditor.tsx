@@ -1,17 +1,33 @@
 import { useState } from 'react';
-import { GROUND, type Joint, type JointType, type Model, type Vec3 } from '../core';
-import { Check, Num, Pick, RemoveButton, Text, type Option } from './fields';
-import { uid } from './format';
+import { GROUND, type Joint, type JointType, type Link, type Model, type Vec3 } from '../core';
+import { Check, Num, OptionalNum, Pick, RemoveButton, Text, type Option } from './fields';
+import { fmt, uid } from './format';
 
 type Update = (fn: (m: Model) => Model) => void;
 
-const JOINT_TYPES: Option[] = [
+export const JOINT_TYPES: Option[] = [
   { value: 'revolute', label: 'Hinge (revolute)' },
   { value: 'spherical', label: 'Ball (spherical)' },
   { value: 'prismatic', label: 'Slider (prismatic)' },
   { value: 'cylindrical', label: 'Slide and turn (cylindrical)' },
   { value: 'fixed', label: 'Rigid (fixed)' },
 ];
+
+/** The name the tables use for a joint type, e.g. "Hinge (revolute)". */
+export const jointTypeLabel = (type: JointType): string => JOINT_TYPES.find((o) => o.value === type)?.label ?? type;
+
+/** A joint with these travel stops; an end left empty is dropped, and `limits` goes when both are. */
+function withStops(j: Joint, min: number | undefined, max: number | undefined): Joint {
+  const { limits: _old, ...rest } = j;
+  if (min === undefined && max === undefined) return rest;
+  return { ...rest, limits: { ...(min !== undefined ? { min } : {}), ...(max !== undefined ? { max } : {}) } };
+}
+
+/** An actuator with this shortest and longest length; an end left empty is dropped. */
+function withLengths(l: Link, minLength: number | undefined, maxLength: number | undefined): Link {
+  const { minLength: _a, maxLength: _b, ...rest } = l;
+  return { ...rest, ...(minLength !== undefined ? { minLength } : {}), ...(maxLength !== undefined ? { maxLength } : {}) };
+}
 
 // Series keys that name a joint ('reaction:j1', ...) or a rod/actuator ('link:l1', ...).
 const JOINT_KEYS = ['reaction', 'moment', 'coord', 'motor'];
@@ -51,6 +67,7 @@ const KIND_WORD = { rod: 'Rod', actuator: 'Actuator' } as const;
 
 const needsAxis = (j: Joint) => j.type === 'revolute' || j.type === 'prismatic' || j.type === 'cylindrical';
 const canMotor = (j: Joint) => j.type === 'revolute' || j.type === 'prismatic';
+const hasStops = canMotor;
 
 function Vec(props: { value: Vec3; onChange: (v: Vec3) => void; label: string; step?: number }) {
   return (
@@ -69,6 +86,87 @@ function Vec(props: { value: Vec3; onChange: (v: Vec3) => void; label: string; s
         />
       ))}
     </span>
+  );
+}
+
+function drawnLength(m: Model, l: Link): number {
+  const a = m.points.find((p) => p.id === l.pointA)?.pos;
+  const b = m.points.find((p) => p.id === l.pointB)?.pos;
+  return a && b ? Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]) : NaN;
+}
+
+/** Travel stops of a hinge (deg) or a slider (mm), on their own line of the joint card. */
+function JointStops(props: { joint: Joint; onChange: (min: number | undefined, max: number | undefined) => void }) {
+  const j = props.joint;
+  const unit = j.type === 'revolute' ? 'deg' : 'mm';
+  const min = j.limits?.min;
+  const max = j.limits?.max;
+  const swapped = min !== undefined && max !== undefined && min > max;
+  return (
+    <div className="field-row stops">
+      <span className="field-label">Stops</span>
+      <OptionalNum
+        label={`${j.name} lower travel stop (${unit}, from the drawn position)`}
+        className={swapped ? 'is-invalid' : ''}
+        placeholder="none"
+        hint
+        value={min}
+        onChange={(v) => props.onChange(v, max)}
+      />
+      <span className="field-label">to</span>
+      <OptionalNum
+        label={`${j.name} upper travel stop (${unit}, from the drawn position)`}
+        className={swapped ? 'is-invalid' : ''}
+        placeholder="none"
+        hint
+        value={max}
+        onChange={(v) => props.onChange(min, v)}
+      />
+      <span className="field-label">{unit} from the drawn position</span>
+      {swapped && (
+        <p className="row-problem" role="status">
+          The lower stop is above the upper one. Swap them.
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** Shortest and longest length of an actuator, with its drawn length for reference. */
+function ActuatorLengths(props: { link: Link; drawn: number; onChange: (min: number | undefined, max: number | undefined) => void }) {
+  const l = props.link;
+  const min = l.minLength;
+  const max = l.maxLength;
+  const swapped = min !== undefined && max !== undefined && min > max;
+  return (
+    <div className="field-row stops">
+      <span className="field-label">Length</span>
+      <OptionalNum
+        label={`${l.name} shortest length (mm)`}
+        className={swapped ? 'is-invalid' : ''}
+        placeholder="none"
+        min={0}
+        hint
+        value={min}
+        onChange={(v) => props.onChange(v, max)}
+      />
+      <span className="field-label">to</span>
+      <OptionalNum
+        label={`${l.name} longest length (mm)`}
+        className={swapped ? 'is-invalid' : ''}
+        placeholder="none"
+        min={0}
+        hint
+        value={max}
+        onChange={(v) => props.onChange(min, v)}
+      />
+      <span className="field-label">mm{Number.isFinite(props.drawn) ? `, drawn ${fmt(props.drawn)}` : ''}</span>
+      {swapped && (
+        <p className="row-problem" role="status">
+          The shortest length is above the longest. Swap them.
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -297,7 +395,7 @@ export function ModelEditor(props: {
           <>
             <p className="hint">
               How two bodies may move against each other. Tick Motor on a hinge or slider that is driven, to read its
-              torque or force.
+              torque or force. Stops limit how far a hinge turns or a slider travels; leave them empty for none.
             </p>
             <ul className="cards">
               {model.joints.map((j) => {
@@ -313,7 +411,14 @@ export function ModelEditor(props: {
                         options={JOINT_TYPES}
                         onChange={(v) => {
                           const type = v as JointType;
-                          set({ type, motor: type === 'revolute' || type === 'prismatic' ? j.motor : false });
+                          if (type === j.type) return;
+                          // Stops are in deg for a hinge and mm for a slider: they do not carry over to another type.
+                          update((m) => ({
+                            ...m,
+                            joints: m.joints.map((q) =>
+                              q.id === j.id ? withStops({ ...q, type, motor: type === 'revolute' || type === 'prismatic' ? q.motor : false }, undefined, undefined) : q,
+                            ),
+                          }));
                         }}
                       />
                       <RemoveButton
@@ -351,6 +456,7 @@ export function ModelEditor(props: {
                         )}
                       </div>
                     )}
+                    {hasStops(j) && <JointStops joint={j} onChange={(min, max) => update((m) => ({ ...m, joints: m.joints.map((q) => (q.id === j.id ? withStops(q, min, max) : q)) }))} />}
                   </li>
                 );
               })}
@@ -388,7 +494,7 @@ export function ModelEditor(props: {
           <>
             <p className="hint">
               Members that only push or pull along their length. A rod keeps its length; an actuator changes length and
-              its force is reported.
+              its force is reported. Leave the shortest or longest length of an actuator empty for no limit.
             </p>
             <ul className="cards">
               {model.links.map((l) => {
@@ -409,7 +515,12 @@ export function ModelEditor(props: {
                           const kind = v as 'rod' | 'actuator';
                           // An automatic name follows the kind: "Actuator 2" becomes "Rod 2".
                           const auto = /^(Rod|Actuator) (\d+)$/.exec(l.name.trim());
-                          set(auto ? { kind, name: `${KIND_WORD[kind]} ${auto[2]}` } : { kind });
+                          const patch = auto ? { kind, name: `${KIND_WORD[kind]} ${auto[2]}` } : { kind };
+                          // A rod keeps its length: the shortest and longest length only apply to an actuator.
+                          update((m) => ({
+                            ...m,
+                            links: m.links.map((q) => (q.id !== l.id ? q : kind === 'rod' ? withLengths({ ...q, ...patch }, undefined, undefined) : { ...q, ...patch })),
+                          }));
                         }}
                       />
                       <RemoveButton
@@ -445,6 +556,13 @@ export function ModelEditor(props: {
                         }}
                       />
                     </div>
+                    {l.kind === 'actuator' && (
+                      <ActuatorLengths
+                        link={l}
+                        drawn={drawnLength(model, l)}
+                        onChange={(min, max) => update((m) => ({ ...m, links: m.links.map((q) => (q.id === l.id ? withLengths(q, min, max) : q)) }))}
+                      />
+                    )}
                   </li>
                 );
               })}

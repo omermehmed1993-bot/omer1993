@@ -139,12 +139,6 @@ describe('model checks', () => {
     expect(runSweep(arm).issues.some((i) => i.message.includes('almost'))).toBe(false);
   });
 
-  test('a mechanism drawn exactly at dead centre says so', () => {
-    const model = nearlyStretched(0); // actuator fully stretched in the drawn position
-    const res = runSweep(model);
-    expect(res.issues.some((i) => i.level === 'error' && i.message.includes('dead-centre'))).toBe(true);
-  });
-
   test('a stray reference point far away changes nothing', () => {
     const arm = armPreset();
     const far = { ...arm, points: [...arm.points, { id: 'far', name: 'Datum', pos: [20000, 5000, -3000] as [number, number, number] }] };

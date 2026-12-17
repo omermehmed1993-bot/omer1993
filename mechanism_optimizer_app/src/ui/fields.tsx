@@ -28,9 +28,19 @@ export function rangeProblem(n: number, min?: number, max?: number, integer?: bo
  * last valid value comes back and the reason stays readable for a few seconds: in a line
  * under the field when `hint` is set, otherwise as the field's tooltip.
  */
-export function Num(props: {
-  value: number;
-  onChange: (v: number) => void;
+export function Num(props: NumProps & { value: number; onChange: (v: number) => void }) {
+  return <NumberInput {...props} optional={false} onChange={(v) => v !== undefined && props.onChange(v)} />;
+}
+
+/**
+ * Like Num, for a value that may be left unset: an empty field means "not set" and reports
+ * `undefined`. `placeholder` is shown while the field is empty.
+ */
+export function OptionalNum(props: NumProps & { value: number | undefined; onChange: (v: number | undefined) => void; placeholder?: string }) {
+  return <NumberInput {...props} optional />;
+}
+
+interface NumProps {
   label: string;
   id?: string;
   step?: number;
@@ -39,15 +49,26 @@ export function Num(props: {
   integer?: boolean;
   hint?: boolean;
   className?: string;
-}) {
-  const [text, setText] = useState(show(props.value));
+}
+
+function NumberInput(
+  props: NumProps & {
+    value: number | undefined;
+    onChange: (v: number | undefined) => void;
+    optional: boolean;
+    placeholder?: string;
+  },
+) {
+  const shown = (v: number | undefined) => (v === undefined ? '' : show(v));
+  const keptText = (v: number | undefined) => (v === undefined ? 'kept it empty' : `kept ${show(v)}`);
+  const [text, setText] = useState(shown(props.value));
   const [problem, setProblem] = useState('');
   const [after, setAfter] = useState('');
   const focused = useRef(false);
   const timer = useRef<number | null>(null);
   const hintId = useId();
   useEffect(() => {
-    if (!focused.current) setText(show(props.value));
+    if (!focused.current) setText(shown(props.value));
   }, [props.value]);
   useEffect(
     () => () => {
@@ -68,6 +89,7 @@ export function Num(props: {
         aria-invalid={message ? true : undefined}
         aria-describedby={message && props.hint ? hintId : undefined}
         title={message ? `${props.label}: ${message}` : props.label}
+        placeholder={props.placeholder}
         value={text}
         onFocus={(e) => {
           focused.current = true;
@@ -76,9 +98,9 @@ export function Num(props: {
         }}
         onBlur={() => {
           focused.current = false;
-          setText(show(props.value));
+          setText(shown(props.value));
           if (problem) {
-            setAfter(`${problem}; kept ${show(props.value)}`);
+            setAfter(`${problem}; ${keptText(props.value)}`);
             setProblem('');
             if (timer.current !== null) window.clearTimeout(timer.current);
             timer.current = window.setTimeout(() => setAfter(''), 5000);
@@ -87,6 +109,12 @@ export function Num(props: {
         onChange={(e) => {
           const t = e.target.value;
           setText(t);
+          if (props.optional && t.trim() === '') {
+            // An empty optional field is a valid answer: the value is not set.
+            setProblem('');
+            props.onChange(undefined);
+            return;
+          }
           const n = parseNumber(t);
           // Half-typed text ("", "-", ".", "1e") is not an error yet; it is simply not applied.
           const halfTyped = !Number.isFinite(n) && /^[+-]?[.,]?$|e[+-]?$/i.test(t.trim());
@@ -98,7 +126,8 @@ export function Num(props: {
           if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
           e.preventDefault();
           const step = (props.step ?? 1) * (e.shiftKey ? 10 : 1);
-          const next = Math.round((props.value + (e.key === 'ArrowUp' ? step : -step)) * 1000) / 1000;
+          const from = props.value ?? 0;
+          const next = Math.round((from + (e.key === 'ArrowUp' ? step : -step)) * 1000) / 1000;
           if (!check(next)) {
             props.onChange(next);
             setText(show(next));

@@ -37,6 +37,7 @@ Units are mm, N and kg. Z points up.
 | Rod | a fixed-length member that only pushes or pulls along its length |
 | Linear actuator | the same, but its length can change and its force is reported |
 | Load | a force on a body at a point. Body weight is added from mass and gravity |
+| Travel stop | optional: lowest and highest angle or travel of a hinge or slider (from the drawn pose), shortest and longest length of an actuator |
 
 The range of motion is set by choosing one hinge angle, slider travel or
 actuator extension and a start and end value, measured from the drawn pose. If
@@ -58,6 +59,13 @@ position.
   average, range, value at the start or end, and others), subject to limits on
   other quantities such as an actuator's stroke ratio.
 - **Sensitivity**: how much the goal changes per mm for every point coordinate.
+- **Travel stops**: positions where a joint or actuator is beyond its stop are
+  marked and counted (the motion is not cut short there), and the optimizer
+  accepts no design that passes one.
+- **Repeated constraints**: the joints, rods and actuators whose forces are not
+  unique are named and cannot be chosen as a goal or limit; where changing a
+  hinge to a ball or slide-and-turn joint removes the repeat without changing
+  the motion, that change is offered.
 
 ## Layout of the code
 
@@ -72,6 +80,7 @@ position.
 | `tests/complex.test.ts` | many-part mechanisms against physical laws and closed forms |
 | `tests/random.test.ts` | 120 generated mechanisms against the same laws |
 | `tests/regressions.test.ts` | one test per defect found in review |
+| `tests/step1.test.ts` | dead-centre starts, non-unique forces, travel stops |
 | `tests/models.ts`, `tests/invariants.ts` | test mechanisms and the independent checks |
 
 The core has no browser dependencies and can be used from a script:
@@ -86,7 +95,7 @@ const best = optimizeSync(model).best;
 
 ## How the solver is checked
 
-`npm test` runs two suites. Neither compares the solver with its own earlier
+`npm test` runs the suites below. None compares the solver with its own earlier
 output; every check is against an independent calculation or a physical law.
 
 `tests/core.test.ts` covers the building blocks:
@@ -132,6 +141,15 @@ and an actuator on one hinge, an actuator in line with its hinge, duplicate
 ids, almost-parallel axes, optimizer limits of zero, starting designs outside
 the allowed ranges).
 
+`tests/step1.test.ts` covers mechanisms drawn at a dead centre (a slider-crank
+at top dead centre against the crank-angle formula and force times slider speed
+per crank angle, both ways out, an actuator drawn fully stretched or fully
+folded), repeated constraints (every value not named as non-unique must be the
+same after moving and reordering the model; the offered joint changes must
+leave motion and efforts unchanged), travel stops (counts and excess against a
+direct count, and the optimizer's result re-checked independently), and the
+defects an independent review found in this part.
+
 ### Conventions worth knowing
 
 - The range of motion is walked from the drawn position outwards in both
@@ -144,6 +162,14 @@ the allowed ranges).
   joint the two parts' joint points separate as it slides, so swapping the
   parts changes the reported moment (the physics is the same).
 - Joint angles are continuous over a range: a full turn reads 360, not 0.
+- A mechanism drawn at a dead centre of the moved quantity (crank and rod in
+  line, an actuator in line with its hinge) can leave that position in two
+  ways. One is shown and named; "Fold the other way" shows the other. The moved
+  quantity can then only go one way, positions on the other side are marked
+  unreachable. If the loads cannot be held at the drawn position itself (an
+  actuator in line with its hinge), no forces are given for it.
+- Where the loads are not held (a part is free to move under load), no forces
+  are given for that position; angles and lengths still are.
 - If the moving actuator forces another actuator to change length (they act on
   the same freedom), the other one is let go and the tool says so; if a
   different actuator could have been let go instead, it names both. If two
@@ -156,15 +182,18 @@ the allowed ranges).
 
 - Forces are static. There is no inertia, friction or contact.
 - Parts are known only by their points, mass and centre of mass. Nothing checks
-  whether two parts would collide or whether a joint runs past its travel.
+  whether two parts would collide.
+- Travel stops apply to hinges, sliders and actuators; ball and slide-and-turn
+  joints have none.
 - One quantity is moved through its range at a time.
 - When constraints repeat each other, actuator forces are still exact, but the
   split of reaction forces between the joints involved is one of several
   possible answers. The tool says when this applies.
 - Near a locked (dead-centre) position forces grow without limit and the
   mechanism can continue on either of two assemblies; watch the 3D view when
-  forces spike. A mechanism drawn exactly at dead centre of the motion you ask
-  for is refused with a message; draw it slightly away from that position.
+  forces spike. A dead centre met in the middle of the range ends the travel
+  in that direction. A position that is locked for good (no small movement
+  frees it) is refused with a message.
 - Hinges in a closed chain need exactly parallel axes (or ball joints) to
   move. Axes that differ in a late digit are pointed out, not corrected.
 - The optimizer is a global sampling followed by local searches. It is

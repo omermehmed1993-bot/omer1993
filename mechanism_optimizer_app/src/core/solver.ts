@@ -8,16 +8,19 @@
 // applied loads and J is the constraint Jacobian. The multiplier of an
 // actuator's constraint is the force (or torque) it has to supply.
 
+import { addClearance } from './clearance';
 import {
   GROUND,
   type Analysis,
   type BodyPose,
   type Issue,
   type Joint,
+  type JointType,
   type Model,
   type SeriesInfo,
   type StepResult,
   type SweepResult,
+  type TravelCheck,
   type Vec3,
   type Wrench,
 } from './types';
@@ -29,7 +32,9 @@ import {
   cross,
   dot,
   expMap,
+  dependentRows,
   matrixRank,
+  mulberry32,
   rankByElimination,
   norm,
   normalize,
@@ -118,6 +123,25 @@ export function bodyPoints(model: Model): Map<string, string[]> {
   return out;
 }
 
+const finite = (v: number | undefined): v is number => typeof v === 'number' && Number.isFinite(v);
+const round2 = (v: number): string => String(Number(v.toFixed(2)));
+
+/** The travel stops of a hinge or slide, if any are set. */
+function travelStops(j: Joint): { min?: number; max?: number } | null {
+  if (j.type !== 'revolute' && j.type !== 'prismatic') return null;
+  const min = finite(j.limits?.min) ? j.limits?.min : undefined;
+  const max = finite(j.limits?.max) ? j.limits?.max : undefined;
+  return min === undefined && max === undefined ? null : { min, max };
+}
+
+/** The shortest and longest length of an actuator, if set. */
+function lengthStops(l: Model['links'][number]): { min?: number; max?: number } | null {
+  if (l.kind !== 'actuator') return null;
+  const min = finite(l.minLength) ? l.minLength : undefined;
+  const max = finite(l.maxLength) ? l.maxLength : undefined;
+  return min === undefined && max === undefined ? null : { min, max };
+}
+
 export function validateModel(model: Model): Issue[] {
   const issues: Issue[] = [];
   const err = (message: string) => issues.push({ level: 'error', message });
@@ -141,6 +165,16 @@ export function validateModel(model: Model): Issue[] {
   for (const p of model.points) {
     if (!p.pos.every((v) => Number.isFinite(v))) err(`Point "${p.name}" has a coordinate that is not a number.`);
   }
+  const badRadius = (r: number | undefined) => r !== undefined && !(Number.isFinite(r) && r >= 0);
+  for (const b of model.bodies) {
+    if (badRadius(b.radius)) err(`Part "${b.name}" has a radius that is not a number of zero or more. Enter its bar radius in mm, or clear it.`);
+    for (const id of b.shape ?? []) {
+      if (!points.has(id)) err(`Part "${b.name}" has an outline point that does not exist. Remove it from the part's outline.`);
+    }
+  }
+  for (const l of model.links) {
+    if (badRadius(l.radius)) err(`"${l.name}" has a radius that is not a number of zero or more. Enter its radius in mm, or clear it.`);
+  }
   for (const j of model.joints) {
     if (!bodies.has(j.bodyA) || !bodies.has(j.bodyB)) err(`Joint "${j.name}" refers to a body that does not exist. Choose the two bodies it connects.`);
     else if (j.bodyA === j.bodyB) err(`Joint "${j.name}" connects a body to itself. Choose two different bodies.`);
@@ -151,6 +185,17 @@ export function validateModel(model: Model): Issue[] {
     if (j.motor && j.type !== 'revolute' && j.type !== 'prismatic') {
       warn(`Joint "${j.name}": only revolute and prismatic joints can be motors; the motor is ignored.`);
     }
+    if (j.type !== 'revolute' && j.type !== 'prismatic' && (finite(j.limits?.min) || finite(j.limits?.max))) {
+      warn(`Joint "${j.name}": travel stops work on hinges and slides only; the stops are ignored.`);
+    }
+    const stops = travelStops(j);
+    if (stops) {
+      if (stops.min !== undefined && stops.max !== undefined && stops.min > stops.max) {
+        err(`Joint "${j.name}": the lower travel stop is above the upper one. Swap them.`);
+      } else if ((stops.min !== undefined && stops.min > 0) || (stops.max !== undefined && stops.max < 0)) {
+        warn(`Joint "${j.name}" is drawn outside its travel stops, which are measured from the drawn position.`);
+      }
+    }
   }
   for (const l of model.links) {
     const pa = points.get(l.pointA);
@@ -160,6 +205,17 @@ export function validateModel(model: Model): Issue[] {
     else if (l.bodyA === l.bodyB) err(`${what} "${l.name}" has both ends on the same body. Put its ends on two different bodies.`);
     if (!pa || !pb) err(`${what} "${l.name}" refers to a point that does not exist. Choose a point for each end.`);
     else if (!(norm(sub(pa.pos, pb.pos)) > 1e-9)) err(`${what} "${l.name}" has zero length. Give its two ends different points.`);
+    const stops = lengthStops(l);
+    if (stops && pa && pb) {
+      const drawn = norm(sub(pa.pos, pb.pos));
+      if (stops.min !== undefined && stops.max !== undefined && stops.min > stops.max) {
+        err(`Actuator "${l.name}": its shortest length is above its longest one. Swap them.`);
+      } else if (stops.min !== undefined && drawn < stops.min - 1e-9) {
+        warn(`Actuator "${l.name}" is drawn ${round2(drawn)} mm long, shorter than its shortest length.`);
+      } else if (stops.max !== undefined && drawn > stops.max + 1e-9) {
+        warn(`Actuator "${l.name}" is drawn ${round2(drawn)} mm long, longer than its longest length.`);
+      }
+    }
   }
   for (const l of model.loads) {
     if (!bodies.has(l.body)) err(`Load "${l.name}" refers to a body that does not exist.`);
@@ -562,8 +618,7 @@ const tagId = (prim: Prim): string => prim.tag.slice(prim.tag.indexOf(':') + 1);
  * the ones held so far has to move with them instead (a "follower"): it still
  * carries force, but it does not constrain the motion.
  */
-export function analyze(c: Compiled): { analysis: Analysis; kin: Prim[]; issue: Issue | null } {
-  const st = newState(c);
+export function analyze(c: Compiled, st: State = newState(c)): { analysis: Analysis; kin: Prim[]; issue: Issue | null } {
   const rPassive = jacobianRank(c, c.passive, st);
   const rLocked = jacobianRank(c, [...c.passive, ...c.effort], st);
   const driver = c.drive ?? c.driveEffort;
@@ -580,7 +635,7 @@ export function analyze(c: Compiled): { analysis: Analysis; kin: Prim[]; issue: 
     if (rKin === rPassive) {
       issue = {
         level: 'error',
-        message: `${c.driverLabel} cannot change in the drawn position: the joints and rods hold it fixed there. Either the mechanism is locked, or it is drawn exactly at a dead-centre position of this motion. Move a different joint or actuator, or draw the mechanism slightly away from that position.`,
+        message: `${c.driverLabel} cannot change: the joints and rods hold it fixed, and no small movement of the mechanism frees it. Move a different joint or actuator, or remove the joint or rod that locks it.`,
       };
     }
   }
@@ -618,21 +673,234 @@ export function analyze(c: Compiled): { analysis: Analysis; kin: Prim[]; issue: 
       }
     }
   }
+  const redundant = totalRows(c.passive) - rPassive;
+  const repeatedActuators = c.effort.length - (rLocked - rPassive);
   return {
     analysis: {
       dof: c.n - rPassive,
       dofLocked: c.n - rLocked,
-      redundant: totalRows(c.passive) - rPassive,
+      redundant,
       followers,
       alternatives,
       shared,
       idle,
       free: c.n - rKin,
-      repeatedActuators: c.effort.length - (rLocked - rPassive),
+      repeatedActuators,
+      notUnique: redundant > 0 || repeatedActuators > 0 ? nonUnique(c, st) : [],
+      deadCentre: null,
     },
     kin,
     issue,
   };
+}
+
+/**
+ * The series whose values are one of several possible answers: forces of
+ * constraints that can be written as a combination of other constraints. A
+ * self-balanced set of forces can be added to them without disturbing the
+ * balance of any part.
+ */
+function nonUnique(c: Compiled, st: State): string[] {
+  const prims = [...c.passive, ...c.effort];
+  const m = totalRows(prims);
+  if (m === 0 || c.n === 0) return [];
+  const Phi = new Float64Array(m);
+  const J = new Float64Array(m * c.n);
+  evalPrims(c, prims, st, Phi, J);
+  const dependent = dependentRows(J, m, c.n);
+  const keys = new Set<string>();
+  let row = 0;
+  for (const prim of prims) {
+    let hit = false;
+    for (let k = 0; k < prim.rows; k++) hit = hit || dependent[row + k];
+    if (hit) {
+      const colon = prim.tag.indexOf(':');
+      const kind = prim.tag.slice(0, colon);
+      const id = prim.tag.slice(colon + 1);
+      if (kind === 'joint') keys.add(prim.type === 'DD' ? `moment:${id}` : `reaction:${id}`);
+      else keys.add(`${kind}:${id}`);
+    }
+    row += prim.rows;
+  }
+  return c.series.map((x) => x.key).filter((key) => keys.has(key));
+}
+
+/** Current value of the quantity a driver primitive controls (rad or mm). */
+function primValue(st: State, prim: Prim): number {
+  if (prim.type === 'ANG') return primAngle(st, prim);
+  const rA = lever(st, prim.a, prim.sa);
+  const rB = lever(st, prim.b, prim.sb);
+  const d = sub(position(st, prim.b, prim.sb, rB), position(st, prim.a, prim.sa, rA));
+  return prim.type === 'DIST' ? norm(d) : dot(direction(st, prim.a, prim.ua), d);
+}
+
+interface Escape {
+  state: State; // a pose just off the dead centre
+  at: number; // driver value there, in user units
+  analysis: Analysis;
+  kin: Prim[];
+  label: string; // which of the two ways out this is
+}
+
+/**
+ * A mechanism drawn exactly at a dead centre of the driver (a crank and
+ * connecting rod in line, an actuator fully stretched) cannot be started from
+ * that pose: the driver does not change for any small movement. This moves
+ * the mechanism a hair along a motion that the joints and the other actuators
+ * leave free, where the driver does have a grip, and returns that pose.
+ *
+ * There are two such ways out, mirror images of each other (the crank going
+ * one way round or the other). `fold` picks one: +1 is the one in which the
+ * first joint or actuator that moves gets a larger value.
+ */
+function leaveDeadCentre(c: Compiled, fold: 1 | -1): Escape | null {
+  const driver = c.drive ?? c.driveEffort;
+  if (!driver || c.n === 0) return null;
+  const others = c.effort.filter((e) => e !== driver);
+  const design = newState(c);
+  const size = 2e-3 * c.Lc;
+  const rnd = mulberry32(20240607);
+  const x = new Float64Array(c.n);
+  for (let i = 0; i < c.n; i++) x[i] = rnd() - 0.5;
+  const moved = (twist: Float64Array, k: number): State => {
+    const st = newState(c);
+    for (let i = 0; i < c.nb; i++) {
+      const o = 6 * i;
+      st.p[3 * i] += k * twist[o];
+      st.p[3 * i + 1] += k * twist[o + 1];
+      st.p[3 * i + 2] += k * twist[o + 2];
+      applyRotation(st.R, 9 * i, expMap([(k * twist[o + 3]) / c.Lc, (k * twist[o + 4]) / c.Lc, (k * twist[o + 5]) / c.Lc]));
+    }
+    return st;
+  };
+  // Displacement of a nearby pose from the drawn one, as a twist per body (small rotations).
+  const twistOf = (st: State): Float64Array => {
+    const d = new Float64Array(c.n);
+    for (let i = 0; i < c.nb; i++) {
+      const o = 6 * i;
+      const r = 9 * i;
+      d[o] = st.p[3 * i] - design.p[3 * i];
+      d[o + 1] = st.p[3 * i + 1] - design.p[3 * i + 1];
+      d[o + 2] = st.p[3 * i + 2] - design.p[3 * i + 2];
+      d[o + 3] = 0.5 * (st.R[r + 7] - st.R[r + 5]) * c.Lc;
+      d[o + 4] = 0.5 * (st.R[r + 2] - st.R[r + 6]) * c.Lc;
+      d[o + 5] = 0.5 * (st.R[r + 3] - st.R[r + 1]) * c.Lc;
+    }
+    return d;
+  };
+  const before: Record<string, number> = {};
+  readMeasures(c, design, {}, before, false);
+  const base = primValue(design, driver);
+  const own = c.drive ? '' : driver.tag.replace('link:', 'length:').replace('motor:', 'coord:');
+  const ownKey = c.model.sweep.driver.kind === 'joint' ? `coord:${c.model.sweep.driver.id}` : own;
+
+  for (const release of [null, ...others]) {
+    const held = [...c.passive, ...others.filter((e) => e !== release)];
+    const w = makeWork(c, held);
+    const first = moved(x, size / Math.sqrt(sumSq(x)));
+    if (!solvePose(c, held, first, w)) continue;
+    const d = twistOf(first);
+    const nd = Math.sqrt(sumSq(d));
+    if (nd < 1e-3 * size) continue; // nothing is free to move while these are held
+    const attempt = (sign: number) => {
+      const st = moved(d, (sign * size) / nd);
+      if (!solvePose(c, held, st, w)) return null;
+      // A motion that is only free to first order (a strut square to a slide) is pulled back to
+      // the drawn pose when the joints are closed again: that is a locked mechanism, not a dead centre.
+      if (Math.sqrt(sumSq(twistOf(st))) < 0.3 * size) return null;
+      const found = analyze(c, st);
+      if (found.issue) return null;
+      const now = primValue(st, driver);
+      const at = (driver.type === 'ANG' ? wrapAngle(now - base) : now - base) / c.driveScale;
+      if (!(Math.abs(at) > 1e-12 * (c.driverUnit === 'deg' ? 1 : c.Lc))) return null;
+      return { st, found, at };
+    };
+    let out = attempt(1);
+    if (!out) continue;
+    // Name the way out by the first joint or actuator that moves noticeably.
+    const after: Record<string, number> = {};
+    readMeasures(c, out.st, {}, after, false);
+    const change = (ms: Measure) => (after[ms.key] - before[ms.key]) * (ms.kind === 'angle' ? DEG * c.Lc : 1);
+    // Only quantities that are shown and that really move count (a rod length never does).
+    const candidates = c.measures.filter((ms) => ms.key !== ownKey && c.series.some((info) => info.key === ms.key));
+    const top = Math.max(0, ...candidates.map((ms) => Math.abs(change(ms))));
+    const ref = top > 0.02 * size ? candidates.find((ms) => Math.abs(change(ms)) >= 0.2 * top) : undefined;
+    let label = 'the first of the two';
+    if (ref) {
+      if (Math.sign(change(ref)) !== fold) {
+        const other = attempt(-1);
+        if (other) out = other;
+      }
+      const name = c.series.find((info) => info.key === ref.key)?.label ?? ref.key;
+      label = `${name} ${fold > 0 ? 'increasing' : 'decreasing'}`;
+    } else {
+      // No hinge or slide to name the way out by: the two ways are told apart by the direction
+      // in which the parts leave the drawn position.
+      const reach = Math.max(...Array.from(d, Math.abs));
+      const lead = d.findIndex((v) => Math.abs(v) >= 0.2 * reach);
+      if (Math.sign(d[lead]) !== fold) {
+        const other = attempt(-1);
+        if (other) out = other;
+      }
+      if (fold < 0) label = 'the second of the two';
+    }
+    return { state: out.st, at: out.at, analysis: out.found.analysis, kin: out.found.kin, label };
+  }
+  return null;
+}
+
+/**
+ * Joint changes that remove repeated constraints without changing how the
+ * mechanism moves: a hinge that only repeats what others enforce can become a
+ * ball joint or a turn-and-slide joint. Joints with a motor, with travel stops,
+ * or that are moved through the range are left alone. `left` is how many
+ * repeated constraints remain after the changes.
+ */
+export function suggestRelaxation(model: Model): { changes: { joint: string; type: JointType }[]; left: number } {
+  const changes: { joint: string; type: JointType }[] = [];
+  if (validateModel(model).some((i) => i.level === 'error')) return { changes, left: 0 };
+  const used = new Set<string>();
+  if (model.sweep.driver.kind === 'joint') used.add(model.sweep.driver.id);
+  for (const crit of [model.optimization.objective, ...model.optimization.constraints]) {
+    if (crit.metric.startsWith('coord:')) used.add(crit.metric.slice(6));
+  }
+  let current = model;
+  let c = compile(current);
+  let st = newState(c);
+  let rPassive = jacobianRank(c, c.passive, st);
+  const rLocked = jacobianRank(c, [...c.passive, ...c.effort], st);
+  let left = totalRows(c.passive) - rPassive;
+  for (let guard = 0; guard < 60 && left > 0; guard++) {
+    const involved = new Set(nonUnique(c, st).filter((k) => k.startsWith('reaction:') || k.startsWith('moment:')).map((k) => k.slice(k.indexOf(':') + 1)));
+    let changed = false;
+    for (const j of [...current.joints].reverse()) {
+      if (changed) break;
+      if (!involved.has(j.id) || j.motor || used.has(j.id) || travelStops(j)) continue;
+      const options: JointType[] = j.type === 'revolute' ? (left >= 2 ? ['spherical', 'cylindrical'] : ['cylindrical']) : j.type === 'prismatic' ? ['cylindrical'] : [];
+      for (const type of options) {
+        const next = { ...current, joints: current.joints.map((q) => (q.id === j.id ? { ...q, type } : q)) };
+        const c2 = compile(next);
+        const st2 = newState(c2);
+        const r2 = jacobianRank(c2, c2.passive, st2);
+        if (r2 !== rPassive) continue; // the mechanism would gain a freedom
+        if (jacobianRank(c2, [...c2.passive, ...c2.effort], st2) !== rLocked) continue;
+        const left2 = totalRows(c2.passive) - r2;
+        if (left2 >= left) continue;
+        const earlier = changes.find((x) => x.joint === j.id);
+        if (earlier) earlier.type = type;
+        else changes.push({ joint: j.id, type });
+        current = next;
+        c = c2;
+        st = st2;
+        rPassive = r2;
+        left = left2;
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) break;
+  }
+  return { changes, left };
 }
 
 interface Work {
@@ -957,6 +1225,8 @@ function emptyResult(issues: Issue[]): SweepResult {
     origins: [],
     driverLabel: '',
     driverUnit: '',
+    travel: [],
+    clearance: [],
   };
 }
 
@@ -965,7 +1235,17 @@ export function runSweep(model: Model): SweepResult {
   const issues = validateModel(model);
   if (issues.some((i) => i.level === 'error')) return emptyResult(issues);
   const c = compile(model);
-  const { analysis, kin, issue } = analyze(c);
+  let { analysis, kin, issue } = analyze(c);
+  // Drawn exactly at a dead centre of the driver: start from a pose a hair off it instead.
+  let escape: Escape | null = null;
+  if (issue) {
+    escape = leaveDeadCentre(c, model.sweep.fold === -1 ? -1 : 1);
+    if (escape) {
+      analysis = { ...escape.analysis, deadCentre: escape.label };
+      kin = escape.kin;
+      issue = null;
+    }
+  }
   if (issue) issues.push(issue);
   const base: SweepResult = {
     ok: false,
@@ -977,6 +1257,8 @@ export function runSweep(model: Model): SweepResult {
     origins: c.origins,
     driverLabel: c.driverLabel,
     driverUnit: c.driverUnit,
+    travel: [],
+    clearance: [],
   };
   if (issue) return base;
 
@@ -1005,6 +1287,9 @@ export function runSweep(model: Model): SweepResult {
   let angles: Record<string, number> = {};
   let anglesGood: Record<string, number> = {};
   const mid = newState(c); // last pose solved inside the current move
+  // Leaving a dead centre, the parts move like the square root of the driver's change, so the
+  // driver is first moved in steps that grow in proportion to how far it has come.
+  let ramp = false;
   const moveTo = (target: number): boolean => {
     const parts = Math.max(1, Math.ceil(Math.abs(target - at) / stride - 1e-9));
     const full = (target - at) / parts;
@@ -1015,7 +1300,11 @@ export function runSweep(model: Model): SweepResult {
     mid.R.set(good.R);
     while (Math.abs(target - pos) > 1e-12 * Math.max(1, Math.abs(target), Math.abs(at))) {
       const last = Math.abs(target - pos) <= Math.abs(step) * (1 + 1e-9);
-      const next = last ? target : pos + step;
+      let next = last ? target : pos + step;
+      if (ramp && pos !== 0) {
+        const cap = pos * (1 + 3 * Math.min(1, Math.abs(step / full)));
+        if (Math.abs(next) > Math.abs(cap)) next = cap;
+      }
       setDriver(next);
       if (solvePose(c, kin, st, kw)) {
         readMeasures(c, st, angles, angles, true);
@@ -1054,33 +1343,59 @@ export function runSweep(model: Model): SweepResult {
   const design = newState(c);
   const order = Array.from({ length: steps + 1 }, (_, k) => k);
   const valueOf = (k: number) => from + ds * k;
-  const up = order.filter((k) => valueOf(k) >= 0).sort((x, y) => valueOf(x) - valueOf(y));
-  const down = order.filter((k) => valueOf(k) < 0).sort((x, y) => valueOf(y) - valueOf(x));
   const results: StepResult[] = new Array(steps + 1);
-  for (const walk of [up, down]) {
+  const record = (k: number, ok: boolean) => {
+    const values: Record<string, number> = {};
+    const wrenches: Record<string, Wrench> = {};
+    let balanced = false;
+    if (ok) {
+      balanced = solveStatics(c, stat, st, sw);
+      if (balanced) {
+        readValues(c, stat, st, sw.lam, values, wrenches);
+      } else {
+        // Where the loads are not held there is no set of forces that balances them: any numbers
+        // would be a best fit that is wrong for every part, so none are given.
+        for (const info of c.series) if (info.group !== 'geometry') values[info.key] = NaN;
+      }
+      readMeasures(c, st, angles, values, false);
+    } else {
+      for (const info of c.series) values[info.key] = NaN;
+    }
+    results[k] = { s: valueOf(k), ok, balanced, past: [], values, wrenches, poses: snapshot(c, ok ? st : good) };
+  };
+  const walkFrom = (start: State, startAt: number, ks: number[]) => {
+    st.p.set(start.p);
+    st.R.set(start.R);
+    good.p.set(start.p);
+    good.R.set(start.R);
+    at = startAt;
+    angles = {};
+    anglesGood = {};
+    let alive = true;
+    for (const k of ks) {
+      if (alive) alive = moveTo(valueOf(k));
+      record(k, alive);
+    }
+  };
+  if (!escape) {
+    walkFrom(design, 0, order.filter((k) => valueOf(k) >= 0).sort((x, y) => valueOf(x) - valueOf(y)));
+    walkFrom(design, 0, order.filter((k) => valueOf(k) < 0).sort((x, y) => valueOf(y) - valueOf(x)));
+  } else {
+    // From a dead centre the driver can only go one way. The drawn position itself is known;
+    // positions on the other side do not exist.
+    const side = Math.sign(escape.at);
+    const tiny = 1e-12 * Math.max(1, Math.abs(from), Math.abs(to));
+    ramp = true;
+    walkFrom(escape.state, escape.at, order.filter((k) => valueOf(k) * side > tiny).sort((x, y) => Math.abs(valueOf(x)) - Math.abs(valueOf(y))));
+    ramp = false;
     st.p.set(design.p);
     st.R.set(design.R);
     good.p.set(design.p);
     good.R.set(design.R);
-    at = 0;
     angles = {};
-    anglesGood = {};
-    let alive = true;
-    for (const k of walk) {
-      const s = valueOf(k);
-      const values: Record<string, number> = {};
-      const wrenches: Record<string, Wrench> = {};
-      if (alive) alive = moveTo(s);
-      const ok = alive;
-      let balanced = false;
-      if (ok) {
-        balanced = solveStatics(c, stat, st, sw);
-        readValues(c, stat, st, sw.lam, values, wrenches);
-        readMeasures(c, st, angles, values, false);
-      } else {
-        for (const info of c.series) values[info.key] = NaN;
-      }
-      results[k] = { s, ok, balanced, values, wrenches, poses: snapshot(c, good) };
+    for (const k of order) {
+      if (results[k]) continue;
+      record(k, Math.abs(valueOf(k)) <= tiny);
     }
   }
   base.steps = results;
@@ -1088,16 +1403,94 @@ export function runSweep(model: Model): SweepResult {
 
   const reached = base.steps.filter((x) => x.ok).length;
   const plural = (count: number, one: string, many: string) => (count === 1 ? one : many);
+
+  // Travel stops: the motion is not cut short at a stop, the positions beyond it are marked.
+  const checkTravel = (key: string, min: number | undefined, max: number | undefined) => {
+    const info = c.series.find((x) => x.key === key);
+    if (!info) return;
+    const item: TravelCheck = { key, label: info.label, unit: info.unit, min, max, low: NaN, high: NaN, excess: 0, count: 0 };
+    const slack = 1e-9 * Math.max(1, Math.abs(min ?? 0), Math.abs(max ?? 0));
+    let lowPast = false;
+    let highPast = false;
+    // two numbers that differ are never printed as the same number
+    const both = (v: number, stop: number): [string, string] => {
+      for (let digits = 2; digits < 9; digits++) {
+        const a = Number(v.toFixed(digits));
+        const b = Number(stop.toFixed(digits));
+        if (a !== b) return [String(a), String(b)];
+      }
+      return [String(v), String(stop)];
+    };
+    for (const step of base.steps) {
+      if (!step.ok) continue;
+      const v = step.values[key];
+      if (!Number.isFinite(v)) continue;
+      item.low = Number.isFinite(item.low) ? Math.min(item.low, v) : v;
+      item.high = Number.isFinite(item.high) ? Math.max(item.high, v) : v;
+      const below = min !== undefined ? min - v : 0;
+      const above = max !== undefined ? v - max : 0;
+      const over = Math.max(below, above);
+      if (over > slack) {
+        step.past.push(key);
+        item.count++;
+        item.excess = Math.max(item.excess, over);
+        if (below > slack) lowPast = true;
+        if (above > slack) highPast = true;
+      }
+    }
+    base.travel.push(item);
+    if (item.count > 0) {
+      const parts: string[] = [];
+      if (min !== undefined && lowPast) {
+        const [v, stop] = both(item.low, min);
+        parts.push(`it goes down to ${v} ${info.unit} and the stop is at ${stop} ${info.unit}`);
+      }
+      if (max !== undefined && highPast) {
+        const [v, stop] = both(item.high, max);
+        parts.push(`it goes up to ${v} ${info.unit} and the stop is at ${stop} ${info.unit}`);
+      }
+      issues.push({
+        level: 'warning',
+        message: `${info.label} passes its travel stop at ${item.count} of ${reached} positions: ${parts.join('; ')}.`,
+      });
+    }
+  };
+  for (const j of model.joints) {
+    const stops = travelStops(j);
+    if (stops) checkTravel(`coord:${j.id}`, stops.min, stops.max);
+  }
+  for (const l of model.links) {
+    const stops = lengthStops(l);
+    if (stops) checkTravel(`length:${l.id}`, stops.min, stops.max);
+  }
+
+  if (escape) {
+    const way = escape.at > 0 ? 'increase' : 'decrease';
+    issues.push({
+      level: 'warning',
+      message: `The mechanism is drawn at a dead centre of ${c.driverLabel}: from there it can only ${way}, and the parts can move out of that position in two ways. Shown is the one with ${escape.label}. ${
+        base.steps.some((x) => x.ok && !x.balanced && Math.abs(x.s) < 1e-12)
+          ? 'At the drawn position itself the loads cannot be held, so no forces are shown there, and close to it forces grow without limit.'
+          : 'Close to the drawn position forces can change very quickly.'
+      }`,
+    });
+  }
   if (reached < base.steps.length) {
     issues.push({
       level: 'warning',
       message:
         reached === 0
           ? 'The mechanism cannot reach any position in the range of motion.'
-          : `The mechanism reaches only ${reached} of ${base.steps.length} positions in the range of motion.`,
+          : escape && base.steps.every((x) => !x.ok || Math.abs(x.s) < 1e-12)
+            ? `The range of motion lies on the side ${c.driverLabel} cannot move to from the drawn position, so only the drawn position is shown. Set the range to the other side.`
+            : reached === 1 && base.steps.length > 2 && base.steps.some((x) => x.ok && Math.abs(x.s) < 1e-12)
+            ? `${c.driverLabel} cannot move away from the drawn position in either direction: the joints and rods lock the mechanism there, or it is at the very end of its travel both ways.`
+            : `The mechanism reaches only ${reached} of ${base.steps.length} positions in the range of motion.`,
     });
   }
-  if (base.steps.some((x) => x.ok && !x.balanced)) {
+  // At a dead centre itself the driver has no grip on the load; that one position is explained above.
+  const unheld = base.steps.filter((x) => x.ok && !x.balanced);
+  if (unheld.length > 0 && !(escape && unheld.every((x) => x.s === 0 || Math.abs(x.s) < 1e-12))) {
     issues.push({
       level: 'warning',
       message:
@@ -1110,9 +1503,23 @@ export function runSweep(model: Model): SweepResult {
     });
   }
   if (analysis.redundant > 0) {
+    const reactions = new Set<string>();
+    const efforts = new Set<string>();
+    for (const key of analysis.notUnique) {
+      const id = key.slice(key.indexOf(':') + 1);
+      if (key.startsWith('reaction:') || key.startsWith('moment:')) reactions.add(`"${model.joints.find((j) => j.id === id)?.name ?? id}"`);
+      else if (key.startsWith('link:')) efforts.add(`"${model.links.find((l) => l.id === id)?.name ?? id}"`);
+      else if (key.startsWith('motor:')) efforts.add(`"${model.joints.find((j) => j.id === id)?.name ?? id}" motor`);
+    }
+    const some = (names: string[]) => (names.length > 6 ? `${names.slice(0, 6).join(', ')} and ${names.length - 6} more` : names.join(', '));
+    const what = [
+      reactions.size > 0 ? `the reactions of ${some([...reactions])}` : '',
+      efforts.size > 0 ? `the forces of ${some([...efforts])}` : '',
+    ].filter(Boolean);
+    const subject = what.length > 0 ? what.join(' and ') : 'the reactions of the joints involved';
     issues.push({
       level: 'warning',
-      message: `${analysis.redundant} ${plural(analysis.redundant, 'constraint repeats', 'constraints repeat')} what other joints already enforce. Actuator and motor efforts are not affected, but the split of reaction forces between the joints involved is one of several possible, so do not use those reactions as a goal or a limit.`,
+      message: `${analysis.redundant} ${plural(analysis.redundant, 'constraint repeats', 'constraints repeat')} what other joints already enforce. ${subject[0].toUpperCase()}${subject.slice(1)} are therefore one of several possible answers and cannot be used as a goal or a limit. Every other value is unique.`,
     });
   }
   const nameOf = (id: string): string =>
@@ -1138,6 +1545,7 @@ export function runSweep(model: Model): SweepResult {
     });
   }
   base.ok = reached === base.steps.length && base.steps.every((x) => x.balanced);
+  addClearance(model, base);
   return base;
 }
 

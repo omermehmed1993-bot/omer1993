@@ -17,6 +17,10 @@ export interface Body {
   name: string;
   mass: number; // kg, 0 = weightless
   com?: string; // point id of the centre of mass; centroid of the body's points if absent
+  /** Radius (mm) of the round bars the part is made of for the clearance check. Absent or 0: not checked. */
+  radius?: number;
+  /** Ids of further points on the part that give it its outline (besides joints, mounts and load points). */
+  shape?: string[];
 }
 
 export type JointType = 'revolute' | 'spherical' | 'prismatic' | 'cylindrical' | 'fixed';
@@ -30,6 +34,8 @@ export interface Joint {
   point: string;
   axis: Vec3; // used by revolute, prismatic, cylindrical
   motor?: boolean; // revolute or prismatic: the joint is actuated and its effort is reported
+  /** Travel stops of a hinge (deg) or a slide (mm), measured from the drawn position. Either end may be left open. */
+  limits?: { min?: number; max?: number };
 }
 
 // A two-force member between a point on body A and a point on body B.
@@ -42,6 +48,11 @@ export interface Link {
   pointA: string;
   bodyB: string;
   pointB: string;
+  /** Actuators only: shortest and longest length (mm). Either may be left open. */
+  minLength?: number;
+  maxLength?: number;
+  /** Radius (mm) of the member for the clearance check. Absent or 0: not checked. */
+  radius?: number;
 }
 
 export interface Load {
@@ -61,6 +72,8 @@ export interface Sweep {
   from: number;
   to: number;
   steps: number;
+  /** Which of its two ways the mechanism leaves a dead-centre drawn position. Default 1. */
+  fold?: 1 | -1;
 }
 
 export type Aggregate = 'peak' | 'max' | 'min' | 'mean' | 'range' | 'ratio' | 'start' | 'end';
@@ -106,7 +119,7 @@ export interface Issue {
 }
 
 export interface SeriesInfo {
-  key: string; // 'link:<id>' | 'motor:<id>' | 'reaction:<id>' | 'moment:<id>' | 'length:<id>' | 'coord:<id>'
+  key: string; // 'link:<id>' | 'motor:<id>' | 'reaction:<id>' | 'moment:<id>' | 'length:<id>' | 'coord:<id>' | 'clearance:min'
   label: string;
   unit: string;
   group: 'effort' | 'member' | 'reaction' | 'geometry';
@@ -121,6 +134,7 @@ export interface StepResult {
   s: number; // driver value in user units (deg or mm)
   ok: boolean; // the pose was reached
   balanced: boolean; // the loads are carried (no loaded free motion)
+  past: string[]; // series keys ('coord:<id>', 'length:<id>') that are beyond their travel stops here
   values: Record<string, number>;
   /**
    * Per joint id: the force (N) and moment (N·mm) the joint applies to its
@@ -129,6 +143,8 @@ export interface StepResult {
    */
   wrenches: Record<string, Wrench>;
   poses: BodyPose[]; // one per moving body, in SweepResult.bodyIds order
+  /** The two parts nearest each other here, when a clearance check is on and the position was reached. */
+  closest?: ClosestPair | null;
 }
 
 export interface Wrench {
@@ -146,6 +162,23 @@ export interface Analysis {
   idle: string[]; // actuators and motors the joints alone hold fixed (their force is not determined)
   free: number; // freedoms that neither the driver nor a held actuator controls during the motion
   repeatedActuators: number; // actuators and motors that act on a motion others already control
+  /** Series keys whose values are one of several possible answers (constraints repeat each other). */
+  notUnique: string[];
+  /** Set when the drawn position is a dead centre of the driver: what is shown, in words. */
+  deadCentre: string | null;
+}
+
+/** How one joint or actuator with travel stops fared over the range of motion. */
+export interface TravelCheck {
+  key: string; // series key: 'coord:<id>' or 'length:<id>'
+  label: string;
+  unit: string;
+  min?: number;
+  max?: number;
+  low: number; // lowest and highest value over the positions reached
+  high: number;
+  excess: number; // how far it goes past a stop, 0 if it stays inside
+  count: number; // positions beyond a stop
 }
 
 export interface SweepResult {
@@ -158,4 +191,25 @@ export interface SweepResult {
   origins: Vec3[]; // design-configuration origin of each moving body
   driverLabel: string;
   driverUnit: string;
+  travel: TravelCheck[]; // one entry per joint or actuator that has travel stops
+  clearance: ClearancePair[]; // one entry per pair of parts that is checked, closest first
+}
+
+/** How close two parts come over the motion. Parts are named 'body:<id>' or 'link:<id>'. */
+export interface ClearancePair {
+  a: string;
+  b: string;
+  nameA: string;
+  nameB: string;
+  min: number; // smallest clearance over the positions reached, mm; negative: they overlap
+  step: number; // index of the position where it occurs
+  overlaps: number; // positions at which the two overlap
+}
+
+export interface ClosestPair {
+  a: string;
+  b: string;
+  clearance: number;
+  from: Vec3; // the two nearest points, on the surfaces of the bars
+  to: Vec3;
 }

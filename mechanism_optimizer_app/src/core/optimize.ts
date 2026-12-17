@@ -62,7 +62,8 @@ export interface Evaluation {
   objective: number; // the objective in its own units (NaN if it could not be evaluated)
   constraintValues: number[];
   reachable: boolean; // every position reached and balanced
-  feasible: boolean; // reachable and every limit met
+  feasible: boolean; // reachable, every limit met and every travel stop respected
+  pastStops: number; // positions at which a joint or actuator is beyond a travel stop
 }
 
 /** Whether a value meets a limit, with one part in a million of slack for rounding. Shared with the interface. */
@@ -70,6 +71,18 @@ export function limitMet(value: number, op: '<=' | '>=', limit: number): boolean
   if (!Number.isFinite(value)) return false;
   const slack = 1e-6 * Math.abs(limit) + 1e-12;
   return op === '<=' ? value <= limit + slack : value >= limit - slack;
+}
+
+/**
+ * Goals and limits that cannot be used because their quantity is one of
+ * several possible answers in this model (see Analysis.notUnique). Returns the
+ * series keys concerned; empty when the optimization is well posed.
+ */
+export function ambiguousCriteria(model: Model): string[] {
+  const res = runSweep({ ...model, sweep: { ...model.sweep, from: 0, to: 0, steps: 1 } });
+  const loose = new Set(res.analysis?.notUnique ?? []);
+  const opt = model.optimization;
+  return [...new Set([opt.objective.metric, ...opt.constraints.map((c) => c.metric)])].filter((key) => loose.has(key));
 }
 
 /** Costs are ordered in tiers: a design that meets every limit, one that breaks a limit, one that cannot move through the range. */
@@ -93,6 +106,7 @@ export function evaluateDesign(model: Model, x: number[], objScale: number, limi
     constraintValues: opt.constraints.map(() => NaN),
     reachable: false,
     feasible: false,
+    pastStops: 0,
   };
   if (total === 0) return out;
   if (bad > 0) {
@@ -118,6 +132,15 @@ export function evaluateDesign(model: Model, x: number[], objScale: number, limi
       cost += Math.min(100 * Math.max(excess, 0) + 1, WORST_PENALTY);
     }
   });
+  // Travel stops of joints and actuators count as limits that are always on.
+  for (const t of res.travel) {
+    if (t.count === 0) continue;
+    feasible = false;
+    out.pastStops = Math.max(out.pastStops, t.count);
+    const span = t.min !== undefined && t.max !== undefined ? t.max - t.min : 0;
+    const scale = Math.max(span, Math.abs(t.min ?? 0), Math.abs(t.max ?? 0), 1);
+    cost += Math.min((100 * t.excess) / scale + 1, WORST_PENALTY);
+  }
   out.cost = Math.min(cost, WORST_REACHABLE);
   out.feasible = feasible;
   return out;

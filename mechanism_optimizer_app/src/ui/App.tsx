@@ -223,6 +223,7 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
             />
             <output className="readout">
               {step ? `${result.driverLabel} ${fmt(step.s)} ${result.driverUnit}` : 'No motion to show'}
+              {step && step.past.length > 0 && <span className="readout-warn">past a travel stop</span>}
             </output>
           </div>
         </section>

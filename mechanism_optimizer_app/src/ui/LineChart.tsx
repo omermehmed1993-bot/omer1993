@@ -16,6 +16,8 @@ export interface LineChartProps {
   cursorIndex: number;
   onCursor: (index: number) => void;
   limit?: { value: number; label: string } | null;
+  /** Travel stops of the plotted quantity: drawn when they fall near the data, left off otherwise. */
+  stops?: { value: number; label: string }[];
   height?: number;
 }
 
@@ -108,7 +110,7 @@ function segments(vals: number[], px: (i: number) => number, py: (v: number) => 
 const pts = (s: { x: number; y: number }[]) => s.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
 
 export function LineChart(props: LineChartProps): JSX.Element {
-  const { x, xLabel, xUnit, series, compare, cursorIndex, onCursor, limit, height = 220 } = props;
+  const { x, xLabel, xUnit, series, compare, cursorIndex, onCursor, limit, stops = [], height = 220 } = props;
   const wrapRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const [width, setWidth] = useState(320);
@@ -130,8 +132,20 @@ export function LineChart(props: LineChartProps): JSX.Element {
   const all = [...finite(mainVals), ...finite(cmpVals)];
   if (limit && Number.isFinite(limit.value)) all.push(limit.value);
   const hasData = finite(mainVals).length + finite(cmpVals).length > 0 && n > 0;
+  // A stop widens the scale only while the scale stays within 1.5 times the data's own span,
+  // so a far-away stop does not flatten the curve; such a stop is simply not drawn.
+  if (hasData) {
+    const dLo = Math.min(...all);
+    const dHi = Math.max(...all);
+    const span = Math.max(dHi - dLo, Math.abs(dHi) * 0.1, Math.abs(dLo) * 0.1, 1e-9);
+    for (const st of stops) {
+      if (!Number.isFinite(st.value)) continue;
+      if (Math.max(dHi, st.value) - Math.min(dLo, st.value) <= 1.5 * span) all.push(st.value);
+    }
+  }
 
   const y = hasData ? buildY(all) : { lo: 0, hi: 1, step: 0.25, ticks: [0, 1] };
+  const shownStops = hasData ? stops.filter((st) => Number.isFinite(st.value) && st.value >= y.lo && st.value <= y.hi) : [];
   const yLabels = y.ticks.map((t) => fmt(t, y.step));
   const padL = Math.max(34, Math.max(...yLabels.map((s) => s.length)) * CH + 12);
   const padR = 18;
@@ -393,6 +407,20 @@ export function LineChart(props: LineChartProps): JSX.Element {
             </text>
           </g>
         )}
+
+        {shownStops.map((st, i) => {
+          const yy = py(st.value);
+          // Labels sit at the left end, clear of the limit label on the right.
+          const ty = yy - 5 < top + 9 ? yy + 13 : yy - 5;
+          return (
+            <g key={`s${i}`}>
+              <line x1={left} x2={right} y1={yy} y2={yy} stroke="var(--warn)" strokeWidth={1.25} strokeDasharray="2 3" opacity={0.9} />
+              <text x={left + 4} y={ty} textAnchor="start" fill="var(--warn)" fontSize={11} stroke="var(--inset)" strokeWidth={3} paintOrder="stroke">
+                {st.label}
+              </text>
+            </g>
+          );
+        })}
 
         {cmpSegs.map((s, i) =>
           s.length > 1 ? (

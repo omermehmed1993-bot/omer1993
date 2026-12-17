@@ -1,7 +1,8 @@
 export * from './types';
-export { runSweep, validateModel, bodyPoints, pointAt } from './solver';
+export { runSweep, validateModel, bodyPoints, pointAt, suggestRelaxation } from './solver';
 export {
   aggregate,
+  ambiguousCriteria,
   applyDesign,
   currentDesign,
   evaluateDesign,
