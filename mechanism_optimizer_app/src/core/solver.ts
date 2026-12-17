@@ -9,6 +9,7 @@
 // actuator's constraint is the force (or torque) it has to supply.
 
 import { addClearance } from './clearance';
+import { effortRate, frictionLoss, frictionOf, inertialLoadAt, massProps, rateAt, refined, type MassProps, type Neighbours } from './dynamics';
 import {
   GROUND,
   type Analysis,
@@ -164,6 +165,33 @@ export function validateModel(model: Model): Issue[] {
   repeated('Loads', model.loads);
   for (const p of model.points) {
     if (!p.pos.every((v) => Number.isFinite(v))) err(`Point "${p.name}" has a coordinate that is not a number.`);
+  }
+  if (model.motion) {
+    if (!(Number.isFinite(model.motion.time) && model.motion.time > 0)) err('The duration of the motion must be a number above zero. Enter the time in seconds, or switch the motion back to slow.');
+    if (model.motion.profile !== 'constant' && model.motion.profile !== 'smooth') err('The motion needs a speed profile: constant speed, or starting and ending at rest.');
+  }
+  const badFriction = (f: Model['joints'][number]['friction']) =>
+    f !== undefined && (!(Number.isFinite(f.mu) && f.mu >= 0) || (f.radius !== undefined && !(Number.isFinite(f.radius) && f.radius >= 0)));
+  for (const j of model.joints) {
+    if (badFriction(j.friction)) err(`Joint "${j.name}": the friction coefficient and the pin radius must be numbers of zero or more.`);
+    else if (frictionOf(j.friction) && j.type !== 'prismatic' && j.type !== 'fixed' && !(frictionOf(j.friction)!.radius > 0)) {
+      warn(
+        j.type === 'cylindrical'
+          ? `Joint "${j.name}" has a friction coefficient but no pin radius, so only the friction of its sliding is counted, not that of its turning. Enter the radius of its pin.`
+          : `Joint "${j.name}" has a friction coefficient but no pin radius, so its friction is not counted. Enter the radius of its pin or ball.`,
+      );
+    }
+  }
+  for (const l of model.links) {
+    if (badFriction(l.friction)) err(`"${l.name}": the friction coefficient and the bearing radius must be numbers of zero or more.`);
+    else if (frictionOf(l.friction) && !(frictionOf(l.friction)!.radius > 0)) {
+      warn(`"${l.name}" has a friction coefficient but no bearing radius, so its friction is not counted. Enter the radius of its end bearings.`);
+    }
+  }
+  for (const b of model.bodies) {
+    if (b.inertia !== undefined && !(b.inertia.length === 3 && b.inertia.every((v) => Number.isFinite(v) && v >= 0))) {
+      err(`Part "${b.name}": the three moments of inertia must be numbers of zero or more.`);
+    }
   }
   const badRadius = (r: number | undefined) => r !== undefined && !(Number.isFinite(r) && r >= 0);
   for (const b of model.bodies) {
@@ -1067,7 +1095,7 @@ function makeStaticsWork(c: Compiled, prims: Prim[]): StaticsWork {
  * until the balance is met. The shift is large enough that rounding errors
  * are not blown up along the repeated constraints.
  */
-function solveStatics(c: Compiled, prims: Prim[], st: State, w: StaticsWork): boolean {
+function solveStatics(c: Compiled, prims: Prim[], st: State, w: StaticsWork, extra: Float64Array | null = null): boolean {
   const n = c.n;
   const m = w.m;
   w.Q.fill(0);
@@ -1083,6 +1111,7 @@ function solveStatics(c: Compiled, prims: Prim[], st: State, w: StaticsWork): bo
     w.Q[o + 4] += t[1] / c.Lc;
     w.Q[o + 5] += t[2] / c.Lc;
   }
+  if (extra) for (let i = 0; i < n; i++) w.Q[i] += extra[i];
   w.lam.fill(0);
   const qMax = maxAbs(w.Q);
   if (qMax === 0) return true;
@@ -1277,6 +1306,66 @@ export function runSweep(model: Model): SweepResult {
   const kw = makeWork(c, kin);
   const sw = makeStaticsWork(c, stat);
 
+  // Motion over time (inertial loads) and joint friction both need to know how the parts move
+  // per unit of the driver. The poses just before and just after each position give that.
+  const motion = model.motion && model.motion.time > 0 ? model.motion : null;
+  const props: (MassProps | null)[] = c.bodyIds.map((id) => {
+    const body = model.bodies.find((b) => b.id === id);
+    return motion && body ? massProps(model, body, c.origins[c.bodyIds.indexOf(id)]) : null;
+  });
+  const frame = { bodyIds: c.bodyIds, origins: c.origins };
+  const hasFriction = model.joints.some((j) => frictionOf(j.friction)) || model.links.some((l) => frictionOf(l.friction));
+  // The actuators and motors that do the moving: the moved one itself, and those let go to follow it.
+  const working: string[] = [];
+  if (c.driveEffort) working.push(c.driveEffort.tag);
+  for (const e of c.effort) if (e !== c.driveEffort && analysis.followers.includes(tagId(e))) working.push(e.tag);
+  const worker = working.length === 1 ? c.series.find((x) => x.key === working[0]) ?? null : null;
+  const perRad = (key: string) => (key.startsWith('motor:') && model.joints.find((j) => j.id === key.slice(6))?.type !== 'prismatic');
+  if (motion) {
+    c.series.push({ key: 'time', label: 'Time', unit: 's', group: 'geometry' });
+    if (worker) {
+      c.series.push({ key: `speed:${worker.key}`, label: worker.label.replace(/ (force|torque)$/, '') + ' speed', unit: perRad(worker.key) ? 'deg/s' : 'mm/s', group: 'geometry' });
+      c.series.push({ key: `power:${worker.key}`, label: worker.label.replace(/ (force|torque)$/, '') + ' power', unit: 'W', group: 'effort' });
+    }
+  }
+  if (hasFriction && worker) {
+    c.series.push({ key: `friction:${worker.key}`, label: `${worker.label}, friction share`, unit: worker.unit, group: 'effort' });
+    c.series.push({ key: `withfriction:${worker.key}`, label: `${worker.label} with joint friction`, unit: worker.unit, group: 'effort' });
+  }
+  const needRates = !!motion || (hasFriction && !!worker);
+  const extra = motion ? new Float64Array(c.n) : null;
+  const hold = newState(c);
+  let noRates = 0;
+  /** The pose at driver value `v`, solved from the pose held in `hold`; `st` is left as `hold`. */
+  const poseAt = (v: number): BodyPose[] | null => {
+    setDriver(v);
+    const got = solvePose(c, kin, st, kw) ? snapshot(c, st) : null;
+    st.p.set(hold.p);
+    st.R.set(hold.R);
+    return got;
+  };
+  /**
+   * Poses at s - h and s + h around the pose in `st` (which is left as it was), and at twice that
+   * distance where the mechanism can go there. Next to an end of travel the distance is made smaller.
+   */
+  const neighbours = (s: number): Neighbours | null => {
+    hold.p.set(st.p);
+    hold.R.set(st.R);
+    let found: Neighbours | null = null;
+    let h = c.driverUnit === 'deg' ? 0.5 : 1e-3 * c.Lc;
+    for (let attempt = 0; attempt < 5 && !found; attempt++, h /= 4) {
+      const after = poseAt(s + h);
+      const before = after && poseAt(s - h);
+      if (!after || !before) continue;
+      found = { before, after, h };
+      const far = poseAt(s + 2 * h);
+      const back = far && poseAt(s - 2 * h);
+      if (far && back) found.wide = { before: back, after: far, h: 2 * h };
+    }
+    setDriver(s);
+    return found;
+  };
+
   const { from, to } = model.sweep;
   const steps = Math.max(1, Math.round(model.sweep.steps));
   const ds = (to - from) / steps;
@@ -1353,15 +1442,55 @@ export function runSweep(model: Model): SweepResult {
     const wrenches: Record<string, Wrench> = {};
     let balanced = false;
     if (ok) {
-      balanced = solveStatics(c, stat, st, sw);
+      const s = valueOf(k);
+      const nb = needRates ? neighbours(s) : null;
+      if (needRates && !nb) noRates++;
+      const here = snapshot(c, st);
+      const pace = motion ? rateAt(motion, from, to, s) : null;
+      if (extra) {
+        extra.fill(0);
+        if (nb && pace) {
+          for (let i = 0; i < c.nb; i++) {
+            const mp = props[i];
+            if (!mp) continue;
+            const load = inertialLoadAt(mp, c.origins[i], i, here[i], nb, pace.rate, pace.accel);
+            for (let a = 0; a < 3; a++) {
+              extra[6 * i + a] = load.force[a];
+              extra[6 * i + 3 + a] = load.moment[a] / c.Lc;
+            }
+          }
+        }
+      }
+      balanced = solveStatics(c, stat, st, sw, extra);
       if (balanced) {
         readValues(c, stat, st, sw.lam, values, wrenches);
+        if (worker) {
+          const own = nb ? refined(nb, (x) => effortRate(model, frame, x, worker.key)) : NaN; // mm or rad per driver unit
+          const effort = values[worker.key];
+          if (pace) {
+            const speed = own * pace.rate; // mm/s or rad/s
+            values[`speed:${worker.key}`] = perRad(worker.key) ? speed / DEG : speed;
+            // force (N) x mm/s / 1000, or torque (N·m) x rad/s
+            values[`power:${worker.key}`] = perRad(worker.key) ? effort * speed : (effort * speed) / 1000;
+          }
+          if (hasFriction) {
+            // What friction takes per unit of the driver has to come from the working actuator: divided by
+            // how far that actuator moves per unit of the driver it is a force (or torque). Friction acts
+            // against the motion, so it adds to the effort moving one way and takes from it moving the
+            // other way; the larger of the two is given, with the sign of the effort.
+            const loss = nb ? refined(nb, (x) => frictionLoss(model, frame, here, x, wrenches, values)) : NaN; // N·mm per driver unit
+            const share = Math.abs(own) > 1e-12 ? loss / Math.abs(own) / (perRad(worker.key) ? 1000 : 1) : NaN;
+            values[`friction:${worker.key}`] = share;
+            values[`withfriction:${worker.key}`] = (effort < 0 ? -1 : 1) * (Math.abs(effort) + share);
+          }
+        }
       } else {
         // Where the loads are not held there is no set of forces that balances them: any numbers
         // would be a best fit that is wrong for every part, so none are given.
         for (const info of c.series) if (info.group !== 'geometry') values[info.key] = NaN;
       }
       readMeasures(c, st, angles, values, false);
+      if (pace) values.time = pace.t;
     } else {
       for (const info of c.series) values[info.key] = NaN;
     }
@@ -1540,6 +1669,23 @@ export function runSweep(model: Model): SweepResult {
       level: 'warning',
       message: `${list(analysis.idle)} cannot change ${plural(analysis.idle.length, 'its', 'their')} length or angle: the joints already fix it, for example because the line of an actuator passes through the hinge it should turn. The force shown for ${plural(analysis.idle.length, 'it', 'them')} is not determined, and it changes the reactions shown for the joints around it.`,
     });
+  }
+  if (noRates > 0) {
+    issues.push({
+      level: 'warning',
+      message: `At ${noRates} ${plural(noRates, 'position', 'positions')} at the very end of travel the speed of the parts could not be worked out, so ${motion ? 'the forces there are those of slow motion' : 'no friction is given there'}.`,
+    });
+  }
+  if ((hasFriction || motion) && working.length > 1) {
+    issues.push({
+      level: 'warning',
+      message: `${list(working.map((key) => (c.series.find((x) => x.key === key)?.label ?? key).replace(/ (force|torque)$/, '')))} all move during this motion, so ${hasFriction ? 'the friction in the joints cannot be put on one of them and is left out' : 'no speed or power is given for any one of them'}. Move one actuator at a time to see it.`,
+    });
+  }
+  if (motion) {
+    if (!model.bodies.some((b) => b.id !== GROUND && b.mass > 0)) {
+      issues.push({ level: 'warning', message: 'The motion has a duration, but no part has a mass, so the forces are the same as for slow motion. Give the moving parts their mass under Bodies.' });
+    }
   }
   const sharing = analysis.repeatedActuators - analysis.idle.length;
   if (sharing > 0) {

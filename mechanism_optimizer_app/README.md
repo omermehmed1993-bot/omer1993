@@ -37,6 +37,7 @@ Units are mm, N and kg. Z points up.
 | Rod | a fixed-length member that only pushes or pulls along its length. An optional radius puts it in the clearance check |
 | Linear actuator | the same, but its length can change and its force is reported |
 | Load | a force on a body at a point. Body weight is added from mass and gravity |
+| Friction | optional, on a joint, rod or actuator: a friction coefficient and the radius of the pin, ball or end bearing it acts at (a slider needs no radius) |
 | Travel stop | optional: lowest and highest angle or travel of a hinge or slider (from the drawn pose), shortest and longest length of an actuator |
 
 The range of motion is set by choosing one hinge angle, slider travel or
@@ -45,15 +46,25 @@ the chosen joint is not a motor, the actuator that has to move with it is found
 automatically and supplies the effort; other actuators and motors hold their
 position.
 
+The range can be given a duration in seconds, at constant speed or starting
+and ending at rest. Without one the motion is taken as slow.
+
 ## What it computes
 
 - **Freedoms of motion**, from the rank of the constraint equations, so
   mechanisms with repeated constraints (for example two hinges on one axis) are
   counted correctly.
 - **Position** at every step, by solving the joint constraints in 3D.
-- **Static force balance** at every step: actuator and motor effort, rod forces,
-  joint reaction forces and moments. Inertia is not included, so the results
-  are for slow motion or holding a pose.
+- **Force balance** at every step: actuator and motor effort, rod forces,
+  joint reaction forces and moments. Without a duration these are the forces
+  of slow motion or of holding each position.
+- **Forces of acceleration**: with a duration, every part with mass adds the
+  force and moment needed to accelerate it (from its mass, centre of mass and
+  inertia), so efforts and reactions are those of the motion as run. Time,
+  speed and power of the moving actuator or motor are reported as well.
+- **Joint friction**: from each joint's reaction force, its friction
+  coefficient and its pin radius, what friction costs the moving actuator or
+  motor is worked out at every position and shown as a band around its force.
 - **Optimization**: chosen point coordinates are moved inside their ranges to
   minimize or maximize a summary of any computed quantity (largest magnitude,
   average, range, value at the start or end, and others), subject to limits on
@@ -89,6 +100,7 @@ position.
 | `src/core/types.ts` | model and result types |
 | `src/core/solver.ts` | constraints, position solve, force balance, sweep |
 | `src/core/optimize.ts` | goal and limit evaluation, the optimizer, sensitivities |
+| `src/core/dynamics.ts` | motion over time, mass properties, inertial loads, friction losses |
 | `src/core/confidence.ts` | repeated searches with the list of distinct optima, tolerance study |
 | `src/core/clearance.ts` | bars of each part, distance between bars, smallest clearance over the motion |
 | `src/core/presets.ts` | six example mechanisms |
@@ -100,6 +112,7 @@ position.
 | `tests/step1.test.ts` | dead-centre starts, non-unique forces, travel stops |
 | `tests/clearance.test.ts` | clearance between parts against hand calculations |
 | `tests/step3.test.ts` | repeated searches and the tolerance study against known answers |
+| `tests/dynamics.test.ts`, `tests/step4.test.ts` | inertial forces and joint friction against textbook formulas |
 | `tests/models.ts`, `tests/invariants.ts` | test mechanisms and the independent checks |
 
 The core has no browser dependencies and can be used from a script:
@@ -187,6 +200,18 @@ force times arm: the worst build, the spread, the share of builds over a limit
 (a quarter of the corner builds and an eighth of the evenly spread ones) and
 the ranking of the coordinates all follow by hand.
 
+`tests/step4.test.ts` checks the forces of acceleration against formulas: a
+bar turning at constant speed (the hinge carries m w² r, the motor nothing), a
+bar speeding up from rest (torque = (I + m r²) × angular acceleration), a mass
+on a slide (force = mass × acceleration, power = force × speed), a two-link arm
+against the textbook equations of motion, a slider-crank at constant crank
+speed against the piston acceleration formula, and the arm example run in one
+second, where the work put in by the actuator must equal the height gained at
+the end and height plus kinetic energy half way. Friction is checked on a motor
+arm (coefficient × pin radius × load), a block pushed up a slope
+(W sin a ± μ W cos a) and the arm example (friction torque over the actuator's
+lever arm). `tests/dynamics.test.ts` covers the building blocks.
+
 ### Conventions worth knowing
 
 - The range of motion is walked from the drawn position outwards in both
@@ -218,6 +243,21 @@ the ranking of the coordinates all follow by hand.
   therefore reported once they fold to within about 19 degrees of each other.
   If two parts overlap in every position, the shapes are the likely cause, not
   the motion, and the message says so.
+- Speeds and accelerations come from the positions just before and after each
+  step (two pairs, so the leading error cancels); the formulas in the tests
+  are met to about one part in a million. At the very end of travel, where
+  the mechanism cannot move further, they cannot be formed and the tool says
+  so.
+- A part's inertia, where it is not entered, is estimated by spreading its
+  mass along its bars (its own, or one from its middle to each point). Enter
+  the values from CAD when they matter. Entered values are about the world X,
+  Y and Z directions through the centre of mass, in the drawn position.
+- Friction is an estimate on top of the force balance, not part of it: the
+  joint forces are those without friction, and the loss they cause is put on
+  the one actuator or motor that does the moving. Friction acts against the
+  motion, so it adds to the effort one way and takes from it the other way;
+  "with joint friction" is the larger of the two. Reaction forces are not
+  changed by it.
 - Where the loads are not held (a part is free to move under load), no forces
   are given for that position; angles and lengths still are.
 - If the moving actuator forces another actuator to change length (they act on
@@ -230,7 +270,15 @@ the ranking of the coordinates all follow by hand.
 
 ## Known limits
 
-- Forces are static. There is no inertia or friction.
+- The motion is prescribed: the tool works out the forces a given motion
+  needs (inverse dynamics). It does not predict how the mechanism moves under
+  given forces, and there is no vibration, backlash or flexing of parts.
+- Rods and actuators have no mass of their own; put their mass on the parts
+  they join if it matters.
+- Friction is dry (Coulomb) friction at joints and end bearings, worked out to
+  first order. It suits coefficients up to about 0.2. It leaves out the edge
+  loads of a joint that also carries a moment, seals and viscous drag, and it
+  is only given when a single actuator or motor does the moving.
 - The clearance check sees round bars, not the real shape of a part. It finds
   a link folding onto its neighbour or an actuator running into an arm; it
   does not replace an interference check in CAD. Plates, housings and covers

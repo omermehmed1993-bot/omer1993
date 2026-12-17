@@ -47,6 +47,13 @@ export interface Joint {
   motor?: boolean; // revolute or prismatic: the joint is actuated and its effort is reported
   /** Travel stops of a hinge (deg) or a slide (mm), measured from the drawn position. Either end may be left open. */
   limits?: { min?: number; max?: number };
+  /** Dry friction in the joint: coefficient, and the pin or ball radius (mm) it acts at. A slide needs no radius. */
+  friction?: Friction;
+}
+
+export interface Friction {
+  mu: number;
+  radius?: number;
 }
 
 // A two-force member between a point on body A and a point on body B.
@@ -64,6 +71,8 @@ export interface Link {
   maxLength?: number;
   /** Radius (mm) of the member for the clearance check. Absent or 0: not checked. */
   radius?: number;
+  /** Dry friction in the bearings at both ends: coefficient and bearing radius (mm). */
+  friction?: Friction;
 }
 
 export interface Load {
@@ -137,7 +146,7 @@ export interface Issue {
 }
 
 export interface SeriesInfo {
-  key: string; // 'link:<id>' | 'motor:<id>' | 'reaction:<id>' | 'moment:<id>' | 'length:<id>' | 'coord:<id>' | 'clearance:min'
+  key: string; // 'link:<id>' | 'motor:<id>' | 'reaction:<id>' | 'moment:<id>' | 'length:<id>' | 'coord:<id>' | 'clearance:min' | 'time' | 'speed:<effort key>' | 'power:<effort key>' | 'friction:<effort key>' | 'withfriction:<effort key>'
   label: string;
   unit: string;
   group: 'effort' | 'member' | 'reaction' | 'geometry';

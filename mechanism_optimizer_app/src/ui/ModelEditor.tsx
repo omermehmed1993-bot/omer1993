@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { GROUND, outlinePoints, type Body, type Joint, type JointType, type Link, type Model, type Vec3 } from '../core';
+import { GROUND, massProps, outlinePoints, type Body, type Friction, type Joint, type JointType, type Link, type Model, type Vec3 } from '../core';
 import { Check, Num, OptionalNum, Pick, RemoveButton, Text, type Option } from './fields';
 import { fmt, uid } from './format';
 
@@ -57,6 +57,81 @@ function withRadius<T extends Body | Link>(x: T, radius: number | undefined): T 
 function withShape(b: Body, shape: string[]): Body {
   const { shape: _old, ...rest } = b;
   return shape.length > 0 ? { ...rest, shape } : rest;
+}
+
+/** A joint, rod or actuator with this friction; nothing entered drops the key. */
+function withFriction<T extends Joint | Link>(x: T, mu: number | undefined, radius: number | undefined): T {
+  const { friction: _old, ...rest } = x;
+  if (mu === undefined && radius === undefined) return rest as T;
+  const friction: Friction = radius === undefined ? { mu: mu ?? 0 } : { mu: mu ?? 0, radius };
+  return { ...rest, friction } as T;
+}
+
+/** Dry friction of a joint or of the end bearings of a rod: coefficient, and the radius it acts at (none for a slider). */
+function FrictionRow(props: { name: string; friction: Friction | undefined; radius: string | null; onChange: (mu: number | undefined, radius: number | undefined) => void }) {
+  const f = props.friction;
+  return (
+    <div className="field-row">
+      <span className="field-label">Friction</span>
+      <OptionalNum
+        label={`${props.name} friction coefficient`}
+        placeholder="none"
+        min={0}
+        step={0.01}
+        hint
+        value={f?.mu}
+        onChange={(mu) => props.onChange(mu, f?.radius)}
+      />
+      {props.radius && (
+        <>
+          <span className="field-label">at {props.radius}</span>
+          <OptionalNum
+            label={`${props.name} ${props.radius} for friction (mm)`}
+            placeholder="radius"
+            min={0}
+            hint
+            value={f?.radius}
+            onChange={(radius) => props.onChange(f?.mu, radius)}
+          />
+          <span className="field-label">mm</span>
+        </>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Moments of inertia of a part about its centre of mass. Empty fields show the estimate that is used;
+ * entering one value keeps the estimate for the other two, clearing one goes back to the estimate.
+ */
+function InertiaRow(props: { model: Model; body: Body; onChange: (inertia: Vec3 | undefined) => void }) {
+  const { model, body } = props;
+  const est = massProps(model, { ...body, inertia: undefined });
+  const guess: Vec3 = est ? [est.inertia[0], est.inertia[4], est.inertia[8]] : [0, 0, 0];
+  const tidy = (v: number) => Number(v.toPrecision(4));
+  return (
+    <div className="field-row">
+      <span className="field-label">Inertia</span>
+      {(['X', 'Y', 'Z'] as const).map((axis, i) => (
+        <OptionalNum
+          key={axis}
+          label={`${body.name} moment of inertia about ${axis} through its centre of mass (kg·m²)`}
+          placeholder={est ? String(tidy(guess[i])) : 'auto'}
+          min={0}
+          step={0.001}
+          hint
+          value={body.inertia?.[i]}
+          onChange={(v) => {
+            if (v === undefined) return props.onChange(undefined);
+            const next = (body.inertia ?? (guess.map(tidy) as Vec3)).slice() as Vec3;
+            next[i] = v;
+            props.onChange(next);
+          }}
+        />
+      ))}
+      <span className="field-label">kg·m² about X, Y, Z{body.inertia ? '' : ', estimated'}</span>
+    </div>
+  );
 }
 
 /** A part with this list of its own bars; an empty list drops the key. */
@@ -429,7 +504,8 @@ export function ModelEditor(props: {
               Rigid parts. Ground is the fixed part. A part is drawn through the points its joints, rods and loads use;
               outline points add to its shape. Give a part a bar radius to check it for clearance with other parts (leave
               it empty to skip it): it is then taken as round bars from its middle to each of its points. If that is not
-              its shape, give it its own bars between any two points; they replace the default.
+              its shape, give it its own bars between any two points; they replace the default. The inertia of a part with
+              mass matters only when the motion is given a duration; left empty it is estimated from the same bars.
             </p>
             <ul className="cards">
               {model.bodies.map((b) => {
@@ -463,6 +539,18 @@ export function ModelEditor(props: {
                         onChange={(v) => edit((q) => ({ ...q, com: v === '~' ? undefined : v }))}
                       />
                     </div>
+                    {b.mass > 0 && (
+                      <InertiaRow
+                        model={model}
+                        body={b}
+                        onChange={(inertia) =>
+                          edit((q) => {
+                            const { inertia: _old, ...rest } = q;
+                            return inertia ? { ...rest, inertia } : rest;
+                          })
+                        }
+                      />
+                    )}
                     <div className="field-row">
                       <span className="field-label">Bar radius</span>
                       <OptionalNum
@@ -504,7 +592,9 @@ export function ModelEditor(props: {
           <>
             <p className="hint">
               How two bodies may move against each other. Tick Motor on a hinge or slider that is driven, to read its
-              torque or force. Stops limit how far a hinge turns or a slider travels; leave them empty for none.
+              torque or force. Stops limit how far a hinge turns or a slider travels; leave them empty for none. A friction
+              coefficient (with the radius of the pin or ball it acts at) adds an estimate of what joint friction costs the
+              moving actuator.
             </p>
             <ul className="cards">
               {model.joints.map((j) => {
@@ -565,6 +655,14 @@ export function ModelEditor(props: {
                         )}
                       </div>
                     )}
+                    {j.type !== 'fixed' && (
+                      <FrictionRow
+                        name={j.name}
+                        friction={j.friction}
+                        radius={j.type === 'prismatic' ? null : j.type === 'spherical' ? 'ball radius' : 'pin radius'}
+                        onChange={(mu, radius) => update((m) => ({ ...m, joints: m.joints.map((q) => (q.id === j.id ? withFriction(q, mu, radius) : q)) }))}
+                      />
+                    )}
                     {hasStops(j) && <JointStops joint={j} onChange={(min, max) => update((m) => ({ ...m, joints: m.joints.map((q) => (q.id === j.id ? withStops(q, min, max) : q)) }))} />}
                   </li>
                 );
@@ -604,7 +702,7 @@ export function ModelEditor(props: {
             <p className="hint">
               Members that only push or pull along their length. A rod keeps its length; an actuator changes length and
               its force is reported. Leave the shortest or longest length of an actuator empty for no limit. Give a radius to
-              check it for clearance with other parts.
+              check it for clearance with other parts. Friction is that of the bearings at its two ends.
             </p>
             <ul className="cards">
               {model.links.map((l) => {
@@ -678,6 +776,12 @@ export function ModelEditor(props: {
                       />
                       <span className="field-label">mm{l.radius !== undefined && l.radius > 0 ? '' : ', not checked'}</span>
                     </div>
+                    <FrictionRow
+                      name={l.name}
+                      friction={l.friction}
+                      radius="bearing radius"
+                      onChange={(mu, radius) => update((m) => ({ ...m, links: m.links.map((q) => (q.id === l.id ? withFriction(q, mu, radius) : q)) }))}
+                    />
                     {l.kind === 'actuator' && (
                       <ActuatorLengths
                         link={l}

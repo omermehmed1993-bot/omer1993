@@ -32,3 +32,4 @@ export {
   type ToleranceReport,
 } from './confidence';
 export type { LocalEnd } from './optimize';
+export { massProps, rateAt, type MassProps } from './dynamics';

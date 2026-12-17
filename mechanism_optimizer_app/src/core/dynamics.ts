@@ -6,7 +6,7 @@
 
 import { cross, rotate } from './math';
 import { partBars } from './clearance';
-import type { Body, BodyPose, Model, Motion, Vec3 } from './types';
+import { GROUND, type Body, type BodyPose, type Friction, type Model, type Motion, type Vec3, type Wrench } from './types';
 
 export interface Rate {
   t: number; // time since the start of the motion, s
@@ -67,14 +67,16 @@ export interface MassProps {
 }
 
 /**
- * Mass, centre of mass and inertia of a part. An inertia that is not entered
+ * Mass, centre of mass and inertia of a part (`middle` is where the mass is
+ * taken to be when no centre of mass is chosen). An inertia that is not entered
  * is estimated by spreading the mass evenly along the part's bars (its own, or
  * one from its middle to each of its points; a single point when it has none), taken about the centre of mass.
  */
-export function massProps(model: Model, body: Body): MassProps | null {
-  if (!(body.mass > 0) || !body.com) return null;
+export function massProps(model: Model, body: Body, middle?: Vec3): MassProps | null {
+  if (!(body.mass > 0)) return null;
   const pos = new Map(model.points.map((p) => [p.id, p.pos]));
-  const com = pos.get(body.com);
+  // without a chosen centre of mass the weight acts at the middle of the part's points, and so does its inertia
+  const com = body.com ? pos.get(body.com) : middle;
   if (!com) return null;
   if (body.inertia && body.inertia.length === 3 && body.inertia.every((v) => Number.isFinite(v) && v >= 0)) {
     const [x, y, z] = body.inertia;
@@ -167,4 +169,184 @@ export function inertialLoad(
   const arm: Vec3 = [c1[0] - here.p[0], c1[1] - here.p[1], c1[2] - here.p[2]];
   const shift = cross(arm, force);
   return { force, moment: [about[0] + shift[0], about[1] + shift[1], about[2] + shift[2]] };
+}
+
+/** Poses of every moving part just before and just after a position: at s - h and s + h. */
+export interface Neighbours {
+  before: BodyPose[];
+  after: BodyPose[];
+  h: number; // in driver units
+  /** The same at twice the distance (s - 2h and s + 2h), when those positions can be reached. */
+  wide?: Neighbours;
+}
+
+/**
+ * An estimate made from the neighbouring poses, with its leading error taken
+ * out. Differences across s - h and s + h are off by a term in h squared; the
+ * same estimate across twice the distance is off by four times as much, so
+ * (4 near - wide) / 3 cancels it.
+ */
+export function refined(nb: Neighbours, estimate: (nb: Neighbours) => number): number {
+  const near = estimate(nb);
+  return nb.wide ? (4 * near - estimate(nb.wide)) / 3 : near;
+}
+
+/** The inertial load of part `i` from the neighbouring poses, refined in the same way. */
+export function inertialLoadAt(
+  props: MassProps,
+  origin: Vec3,
+  i: number,
+  here: BodyPose,
+  nb: Neighbours,
+  rate: number,
+  accel: number,
+): { force: Vec3; moment: Vec3 } {
+  const near = inertialLoad(props, origin, nb.before[i], here, nb.after[i], nb.h, rate, accel);
+  if (!nb.wide) return near;
+  const wide = inertialLoad(props, origin, nb.wide.before[i], here, nb.wide.after[i], nb.wide.h, rate, accel);
+  const mix = (a: Vec3, b: Vec3): Vec3 => [(4 * a[0] - b[0]) / 3, (4 * a[1] - b[1]) / 3, (4 * a[2] - b[2]) / 3];
+  return { force: mix(near.force, wide.force), moment: mix(near.moment, wide.moment) };
+}
+
+/** A usable friction entry: a coefficient above zero. */
+export function frictionOf(f: Friction | undefined): { mu: number; radius: number } | null {
+  if (!f || !(Number.isFinite(f.mu) && f.mu > 0)) return null;
+  return { mu: f.mu, radius: Number.isFinite(f.radius) && (f.radius as number) > 0 ? (f.radius as number) : 0 };
+}
+
+interface Frame {
+  bodyIds: string[];
+  origins: Vec3[];
+}
+
+/** World position of a drawn-position point carried by a part, for the given poses. */
+function carried(frame: Frame, poses: BodyPose[], body: string, pos: Vec3): Vec3 {
+  if (body === GROUND) return pos;
+  const i = frame.bodyIds.indexOf(body);
+  if (i < 0) return pos;
+  const o = frame.origins[i];
+  const r = rotate(poses[i].R, 0, [pos[0] - o[0], pos[1] - o[1], pos[2] - o[2]]);
+  return [poses[i].p[0] + r[0], poses[i].p[1] + r[1], poses[i].p[2] + r[2]];
+}
+
+/** Turn of a part between the two neighbouring poses, as a rotation vector (rad). Ground does not turn. */
+function turn(frame: Frame, nb: Neighbours, body: string): Vec3 {
+  const i = frame.bodyIds.indexOf(body);
+  return body === GROUND || i < 0 ? [0, 0, 0] : rotationBetween(nb.before[i].R, nb.after[i].R);
+}
+
+/**
+ * How fast an actuator's length (mm) or a motor's joint (rad for a hinge, mm
+ * for a slide) changes per unit of the driver, from the neighbouring poses.
+ * `key` is the effort's series key: 'link:<id>' or 'motor:<id>'.
+ */
+export function effortRate(model: Model, frame: Frame, nb: Neighbours, key: string): number {
+  const pos = new Map(model.points.map((p) => [p.id, p.pos]));
+  const id = key.slice(key.indexOf(':') + 1);
+  if (key.startsWith('link:')) {
+    const l = model.links.find((x) => x.id === id);
+    const a = l && pos.get(l.pointA);
+    const b = l && pos.get(l.pointB);
+    if (!l || !a || !b) return 0;
+    const len = (poses: BodyPose[]) => {
+      const pa = carried(frame, poses, l.bodyA, a);
+      const pb = carried(frame, poses, l.bodyB, b);
+      return Math.hypot(pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]);
+    };
+    return (len(nb.after) - len(nb.before)) / (2 * nb.h);
+  }
+  const j = model.joints.find((x) => x.id === id);
+  const at = j && pos.get(j.point);
+  if (!j || !at) return 0;
+  const n = Math.hypot(j.axis[0], j.axis[1], j.axis[2]) || 1;
+  // the axis as the first part carries it, at the middle position (the mean of the two neighbours is close enough for a direction)
+  const ia = frame.bodyIds.indexOf(j.bodyA);
+  const axis0: Vec3 = [j.axis[0] / n, j.axis[1] / n, j.axis[2] / n];
+  const axis = j.bodyA === GROUND || ia < 0 ? axis0 : rotate(nb.after[ia].R, 0, axis0);
+  if (j.type === 'prismatic') {
+    const d = (poses: BodyPose[]) => {
+      const pa = carried(frame, poses, j.bodyA, at);
+      const pb = carried(frame, poses, j.bodyB, at);
+      return [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]] as Vec3;
+    };
+    const d0 = d(nb.before);
+    const d1 = d(nb.after);
+    return ((d1[0] - d0[0]) * axis[0] + (d1[1] - d0[1]) * axis[1] + (d1[2] - d0[2]) * axis[2]) / (2 * nb.h);
+  }
+  const wa = turn(frame, nb, j.bodyA);
+  const wb = turn(frame, nb, j.bodyB);
+  return ((wb[0] - wa[0]) * axis[0] + (wb[1] - wa[1]) * axis[1] + (wb[2] - wa[2]) * axis[2]) / (2 * nb.h);
+}
+
+/**
+ * Work lost to dry friction per unit of the driver (N·mm per driver unit) at
+ * one position: for every joint and rod end with friction, the coefficient
+ * times the force it carries times how far its rubbing surfaces slide.
+ *
+ * The force carried is taken from the balance without friction, so this is a
+ * first-order estimate: right for small coefficients, and it leaves out the
+ * edge loads a joint carries when it also transmits a moment.
+ */
+export function frictionLoss(
+  model: Model,
+  frame: Frame,
+  here: BodyPose[],
+  nb: Neighbours,
+  wrenches: Record<string, Wrench>,
+  values: Record<string, number>,
+): number {
+  const pos = new Map(model.points.map((p) => [p.id, p.pos]));
+  const per = 1 / (2 * nb.h);
+  let loss = 0;
+  for (const j of model.joints) {
+    const f = frictionOf(j.friction);
+    const at = pos.get(j.point);
+    const wr = wrenches[j.id];
+    if (!f || !at || !wr || j.type === 'fixed') continue;
+    const load = Math.hypot(wr.force[0], wr.force[1], wr.force[2]);
+    // turning of the second part relative to the first, and sliding of its joint point relative to the first part's
+    const wa = turn(frame, nb, j.bodyA);
+    const wb = turn(frame, nb, j.bodyB);
+    const turning = Math.hypot(wb[0] - wa[0], wb[1] - wa[1], wb[2] - wa[2]) * per; // rad per driver unit
+    let sliding = 0;
+    if (j.type === 'prismatic' || j.type === 'cylindrical') {
+      const gap = (poses: BodyPose[]): Vec3 => {
+        const pa = carried(frame, poses, j.bodyA, at);
+        const pb = carried(frame, poses, j.bodyB, at);
+        return [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+      };
+      const g0 = gap(nb.before);
+      const g1 = gap(nb.after);
+      sliding = Math.hypot(g1[0] - g0[0], g1[1] - g0[1], g1[2] - g0[2]) * per; // mm per driver unit
+    }
+    const rub = j.type === 'prismatic' ? sliding : Math.hypot(f.radius * turning, sliding);
+    loss += f.mu * load * rub;
+  }
+  for (const l of model.links) {
+    const f = frictionOf(l.friction);
+    const a = pos.get(l.pointA);
+    const b = pos.get(l.pointB);
+    const force = values[`link:${l.id}`];
+    if (!f || !a || !b || !Number.isFinite(force) || f.radius === 0) continue;
+    // swing of the member's line between the neighbouring poses
+    const dir = (poses: BodyPose[]): Vec3 => {
+      const pa = carried(frame, poses, l.bodyA, a);
+      const pb = carried(frame, poses, l.bodyB, b);
+      const n = Math.hypot(pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]) || 1;
+      return [(pb[0] - pa[0]) / n, (pb[1] - pa[1]) / n, (pb[2] - pa[2]) / n];
+    };
+    const u0 = dir(nb.before);
+    const u1 = dir(nb.after);
+    const u = dir(here);
+    const swing = cross(u0, u1); // rotation vector of the line (small step), square to the line
+    for (const body of [l.bodyA, l.bodyB]) {
+      const w = turn(frame, nb, body);
+      const rel: Vec3 = [swing[0] - w[0], swing[1] - w[1], swing[2] - w[2]];
+      // turning of the part about the member's own line does not have to rub in a ball end
+      const along = rel[0] * u[0] + rel[1] * u[1] + rel[2] * u[2];
+      const across = Math.hypot(rel[0] - along * u[0], rel[1] - along * u[1], rel[2] - along * u[2]) * per;
+      loss += f.mu * Math.abs(force) * f.radius * across;
+    }
+  }
+  return loss;
 }

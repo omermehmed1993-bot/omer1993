@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { CLEARANCE_KEY, PIVOT_TRIM, suggestRelaxation, type Model, type SeriesInfo, type SweepResult, type TravelCheck } from '../core';
-import { Num, Pick, type Option } from './fields';
+import { Num, OptionalNum, Pick, type Option } from './fields';
 import { fmt } from './format';
 import { LineChart } from './LineChart';
 import { jointTypeLabel } from './ModelEditor';
@@ -200,6 +200,8 @@ export function MotionPanel(props: {
     (c) => info && c.metric === info.key && (c.aggregate === 'peak' || c.aggregate === 'max' || c.aggregate === 'min'),
   );
   const comparable = compare && compare.steps.length === result.steps.length ? compare : null;
+  // Joint friction is put on the one actuator or motor that does the moving: its plot gets a band of that width.
+  const frictionKey = info && result.series.some((x) => x.key === `friction:${info.key}`) ? `friction:${info.key}` : null;
   const analysis = result.analysis;
   const notUnique = new Set(analysis?.notUnique ?? []);
   const travel = info ? result.travel.find((t) => t.key === info.key) : undefined;
@@ -253,8 +255,41 @@ export function MotionPanel(props: {
           />
           <span className="field-label">steps</span>
         </div>
+        <div className="field-row">
+          <span className="field-label">in</span>
+          <OptionalNum
+            label="Time for the whole range (s)"
+            placeholder="slow"
+            min={0}
+            step={0.1}
+            hint
+            value={model.motion?.time}
+            onChange={(time) =>
+              update((m) => {
+                const { motion: _old, ...rest } = m;
+                return time !== undefined && time > 0 ? { ...rest, motion: { time, profile: m.motion?.profile ?? 'smooth' } } : rest;
+              })
+            }
+          />
+          <span className="field-label">s</span>
+          {model.motion && (
+            <Pick
+              label="How the speed changes over the range"
+              className="grow"
+              value={model.motion.profile}
+              options={[
+                { value: 'smooth', label: 'starting and ending at rest' },
+                { value: 'constant', label: 'at constant speed' },
+              ]}
+              onChange={(profile) => update((m) => (m.motion ? { ...m, motion: { ...m.motion, profile: profile as 'smooth' | 'constant' } } : m))}
+            />
+          )}
+        </div>
         <p className="hint">
-          Values are measured from the drawn pose.
+          Values are measured from the drawn pose.{' '}
+          {model.motion
+            ? 'The forces include what it takes to accelerate the parts that have mass.'
+            : 'Without a time the forces are those of holding each position; enter one to add the forces of accelerating the parts.'}
           {followerNames.length === 1
             ? ` ${followerNames[0]} follows the motion and supplies the effort.`
             : followerNames.length > 1
@@ -327,6 +362,7 @@ export function MotionPanel(props: {
             xLabel={result.driverLabel}
             xUnit={result.driverUnit}
             series={{ label: info.label, unit: info.unit, values: result.steps.map((s) => s.values[info.key]) }}
+            band={frictionKey ? { label: 'with joint friction, either direction', values: result.steps.map((s) => s.values[frictionKey]) } : null}
             compare={
               comparable
                 ? { label: 'Earlier design', unit: info.unit, values: comparable.steps.map((s) => s.values[info.key]) }

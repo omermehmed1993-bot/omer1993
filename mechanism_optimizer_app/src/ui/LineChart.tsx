@@ -21,6 +21,8 @@ export interface LineChartProps {
   height?: number;
   /** Which point to mark: the largest magnitude ('peak', default) or the lowest value ('lowest'). */
   mark?: 'peak' | 'lowest';
+  /** A band around the plotted line: at each position the line's value plus and minus this much. */
+  band?: { values: number[]; label: string } | null;
 }
 
 const HEAD_H = 18;
@@ -112,7 +114,7 @@ function segments(vals: number[], px: (i: number) => number, py: (v: number) => 
 const pts = (s: { x: number; y: number }[]) => s.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
 
 export function LineChart(props: LineChartProps): JSX.Element {
-  const { x, xLabel, xUnit, series, compare, cursorIndex, onCursor, limit, stops = [], height = 220, mark = 'peak' } = props;
+  const { x, xLabel, xUnit, series, compare, cursorIndex, onCursor, limit, stops = [], height = 220, mark = 'peak', band } = props;
   const wrapRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const [width, setWidth] = useState(320);
@@ -133,6 +135,21 @@ export function LineChart(props: LineChartProps): JSX.Element {
   const cmpVals = compare ? compare.values : [];
   const all = [...finite(mainVals), ...finite(cmpVals)];
   if (limit && Number.isFinite(limit.value)) all.push(limit.value);
+  // runs of neighbouring positions that have both a value and a band width
+  const bandRuns: number[][] = [];
+  if (band) {
+    let run: number[] = [];
+    for (let i = 0; i < n; i++) {
+      if (Number.isFinite(mainVals[i]) && Number.isFinite(band.values[i])) {
+        run.push(i);
+        all.push(mainVals[i] + band.values[i], mainVals[i] - band.values[i]);
+      } else if (run.length) {
+        bandRuns.push(run);
+        run = [];
+      }
+    }
+    if (run.length) bandRuns.push(run);
+  }
   const hasData = finite(mainVals).length + finite(cmpVals).length > 0 && n > 0;
   // A stop widens the scale only while the scale stays within 1.5 times the data's own span,
   // so a far-away stop does not flatten the curve; such a stop is simply not drawn.
@@ -337,6 +354,14 @@ export function LineChart(props: LineChartProps): JSX.Element {
             {compare.label}
           </span>
         ) : null}
+        {band && bandRuns.length > 0 ? (
+          <span className="lc-key">
+            <svg width="18" height="8" aria-hidden="true">
+              <rect x="0" y="0" width="18" height="8" fill="var(--warn)" opacity="0.25" />
+            </svg>
+            {band.label}
+          </span>
+        ) : null}
       </div>
       <svg
         ref={svgRef}
@@ -433,6 +458,21 @@ export function LineChart(props: LineChartProps): JSX.Element {
             <circle key={`c${i}`} cx={s[0].x} cy={s[0].y} r={2} fill="var(--muted)" />
           ),
         )}
+
+        {band &&
+          bandRuns.map((run, i) =>
+            run.length > 1 ? (
+              <polygon
+                key={`b${i}`}
+                points={[
+                  ...run.map((k) => `${px(k).toFixed(1)},${py(mainVals[k] + band.values[k]).toFixed(1)}`),
+                  ...[...run].reverse().map((k) => `${px(k).toFixed(1)},${py(mainVals[k] - band.values[k]).toFixed(1)}`),
+                ].join(' ')}
+                fill="var(--warn)"
+                opacity={0.25}
+              />
+            ) : null,
+          )}
 
         {mainSegs.map((s, i) =>
           s.length > 1 ? (
