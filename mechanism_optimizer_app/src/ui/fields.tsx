@@ -1,6 +1,11 @@
 import { useEffect, useId, useRef, useState } from 'react';
 
-const show = (v: number): string => (Number.isFinite(v) ? String(Math.round(v * 1000) / 1000) : '');
+/** Three decimals for ordinary values; four significant figures for small ones (an inertia of 0.00028 is not 0). */
+const show = (v: number): string => {
+  if (!Number.isFinite(v)) return '';
+  const a = Math.abs(v);
+  return String(a >= 1 || a < 1e-9 ? Math.round(v * 1000) / 1000 : Number(v.toPrecision(4)));
+};
 
 /** Reads typed text as a number. A single comma is taken as a decimal mark (3,5 is 3.5). */
 export function parseNumber(text: string): number {

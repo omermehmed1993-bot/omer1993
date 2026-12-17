@@ -251,6 +251,21 @@ function turn(frame: Frame, nb: Neighbours, body: string): Vec3 {
 }
 
 /**
+ * How far a slide has moved along its line in the given poses (mm): the gap between the joint
+ * point as each of the two parts carries it, measured along the line as the first part carries it.
+ * The line turns with the first part; measuring along it leaves that turning out.
+ */
+function slideAt(frame: Frame, poses: BodyPose[], j: Model['joints'][number], at: Vec3): number {
+  const n = Math.hypot(j.axis[0], j.axis[1], j.axis[2]) || 1;
+  const axis0: Vec3 = [j.axis[0] / n, j.axis[1] / n, j.axis[2] / n];
+  const ia = frame.bodyIds.indexOf(j.bodyA);
+  const axis = j.bodyA === GROUND || ia < 0 ? axis0 : rotate(poses[ia].R, 0, axis0);
+  const pa = carried(frame, poses, j.bodyA, at);
+  const pb = carried(frame, poses, j.bodyB, at);
+  return (pb[0] - pa[0]) * axis[0] + (pb[1] - pa[1]) * axis[1] + (pb[2] - pa[2]) * axis[2];
+}
+
+/**
  * How fast an actuator's length (mm) or a motor's joint (rad for a hinge, mm
  * for a slide) changes per unit of the driver, from the neighbouring poses.
  * `key` is the effort's series key: 'link:<id>' or 'motor:<id>'.
@@ -278,16 +293,7 @@ export function effortRate(model: Model, frame: Frame, nb: Neighbours, key: stri
   const ia = frame.bodyIds.indexOf(j.bodyA);
   const axis0: Vec3 = [j.axis[0] / n, j.axis[1] / n, j.axis[2] / n];
   const axis = j.bodyA === GROUND || ia < 0 ? axis0 : rotate(nb.after[ia].R, 0, axis0);
-  if (j.type === 'prismatic') {
-    const d = (poses: BodyPose[]) => {
-      const pa = carried(frame, poses, j.bodyA, at);
-      const pb = carried(frame, poses, j.bodyB, at);
-      return [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]] as Vec3;
-    };
-    const d0 = d(nb.before);
-    const d1 = d(nb.after);
-    return ((d1[0] - d0[0]) * axis[0] + (d1[1] - d0[1]) * axis[1] + (d1[2] - d0[2]) * axis[2]) / (2 * nb.h);
-  }
+  if (j.type === 'prismatic') return (slideAt(frame, nb.after, j, at) - slideAt(frame, nb.before, j, at)) / (2 * nb.h);
   const wa = turn(frame, nb, j.bodyA);
   const wb = turn(frame, nb, j.bodyB);
   return ((wb[0] - wa[0]) * axis[0] + (wb[1] - wa[1]) * axis[1] + (wb[2] - wa[2]) * axis[2]) / (2 * nb.h);
@@ -325,14 +331,8 @@ export function frictionLoss(
     const turning = Math.hypot(wb[0] - wa[0], wb[1] - wa[1], wb[2] - wa[2]) * per; // rad per driver unit
     let sliding = 0;
     if (j.type === 'prismatic' || j.type === 'cylindrical') {
-      const gap = (poses: BodyPose[]): Vec3 => {
-        const pa = carried(frame, poses, j.bodyA, at);
-        const pb = carried(frame, poses, j.bodyB, at);
-        return [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
-      };
-      const g0 = gap(nb.before);
-      const g1 = gap(nb.after);
-      sliding = Math.hypot(g1[0] - g0[0], g1[1] - g0[1], g1[2] - g0[2]) * per; // mm per driver unit
+      // along the slide's own line: the line turning with its part is not sliding
+      sliding = Math.abs(slideAt(frame, nb.after, j, at) - slideAt(frame, nb.before, j, at)) * per; // mm per driver unit
     }
     const rub = j.type === 'prismatic' ? sliding : Math.hypot(f.radius * turning, sliding);
     loss += f.mu * load * rub;

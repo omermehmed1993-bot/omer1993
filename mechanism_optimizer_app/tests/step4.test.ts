@@ -314,3 +314,202 @@ describe('joint friction', () => {
     expect(errorsOf(negative).length).toBe(1);
   });
 });
+
+describe('found by the review of acceleration forces and friction', () => {
+  test('slotted lever: only the sliding along the slot rubs, not the turning of the slot', () => {
+    // A crank pin P (100 mm from Q, 200 mm above the rocker pivot O) carries a block that slides in a
+    // slotted rocker through O. Distance of the block from O at crank angle t: x = sqrt(50000 - 40000 sin t).
+    // A force square to the rocker gives it a constant moment M about O, so the block presses on the slot
+    // with M / x. Friction torque on the crank = mu (M / x) |dx/dt|, dx/dt = -20000 cos t / x.
+    const u: Vec3 = [100 / Math.hypot(100, 200), 0, 200 / Math.hypot(100, 200)];
+    const model: Model = {
+      name: 'slotted lever',
+      points: [
+        { id: 'O', name: 'O', pos: [0, 0, 0] }, { id: 'Q', name: 'Q', pos: [0, 0, 200] }, { id: 'P', name: 'P', pos: [100, 0, 200] },
+        { id: 'F', name: 'F', pos: [400 * u[0], 0, 400 * u[2]] },
+      ],
+      bodies: [ground, { id: 'rocker', name: 'Rocker', mass: 0 }, { id: 'crank', name: 'Crank', mass: 0 }, { id: 'block', name: 'Block', mass: 0 }],
+      joints: [
+        { id: 'jo', name: 'Rocker pivot', type: 'revolute', bodyA: GROUND, bodyB: 'rocker', point: 'O', axis: [0, 1, 0] },
+        { id: 'jc', name: 'Crank', type: 'revolute', bodyA: GROUND, bodyB: 'crank', point: 'Q', axis: [0, 1, 0], motor: true },
+        { id: 'jp', name: 'Pin', type: 'revolute', bodyA: 'crank', bodyB: 'block', point: 'P', axis: [0, 1, 0] },
+        { id: 'js', name: 'Slot', type: 'prismatic', bodyA: 'rocker', bodyB: 'block', point: 'P', axis: u, friction: { mu: 0.2 } },
+      ],
+      links: [],
+      loads: [{ id: 'f', name: 'Load', body: 'rocker', point: 'F', force: [0, 0, -50], follow: true }],
+      gravity: [0, 0, 0],
+      sweep: { driver: { kind: 'joint', id: 'jc' }, from: 0, to: 120, steps: 12 },
+      optimization: goal('motor:jc'),
+    };
+    const M = 50 * u[0] * 400; // N·mm: the part of the force square to the rocker, at 400 mm
+    const byHand = (deg: number) => {
+      const x = Math.sqrt(50000 - 40000 * Math.sin(deg * DEG));
+      return (0.2 * (M / x) * Math.abs((20000 * Math.cos(deg * DEG)) / x)) / 1000; // N·m
+    };
+    for (const swap of [false, true]) {
+      if (swap) model.joints[3] = { ...model.joints[3], bodyA: 'block', bodyB: 'rocker' };
+      const res = runSweep(model);
+      expect(res.issues.filter((i) => i.level === 'error')).toEqual([]);
+      for (const step of res.steps) {
+        expect(step.ok && step.balanced).toBe(true);
+        expect(step.values['friction:motor:jc']).toBeCloseTo(byHand(step.s), 5);
+      }
+      expect(res.steps[9].values['friction:motor:jc']).toBeLessThan(1e-6); // at 90 degrees the block stands still in the slot
+    }
+  });
+
+  /** A four-bar with every joint a hinge: more constraints than a flat mechanism needs. */
+  function fourBar(sideLoad: number): Model {
+    const hinge = (id: string, a: string, b: string, point: string, motor = false) =>
+      ({ id, name: id, type: 'revolute' as const, bodyA: a, bodyB: b, point, axis: [0, 1, 0] as Vec3, motor, friction: { mu: 0.1, radius: 8 } });
+    return {
+      name: 'four-bar',
+      points: [
+        { id: 'A', name: 'A', pos: [0, 0, 0] }, { id: 'B', name: 'B', pos: [30, 0, 70] }, { id: 'C', name: 'C', pos: [230, 0, 110] },
+        { id: 'D', name: 'D', pos: [240, 0, 0] }, { id: 'G', name: 'G', pos: [130, 60, 90] },
+      ],
+      bodies: [ground, { id: 'crank', name: 'Crank', mass: 0 }, { id: 'coupler', name: 'Coupler', mass: 2, com: 'G' }, { id: 'rocker', name: 'Rocker', mass: 0 }],
+      joints: [hinge('jA', GROUND, 'crank', 'A', true), hinge('jB', 'crank', 'coupler', 'B'), hinge('jC', 'coupler', 'rocker', 'C'), hinge('jD', GROUND, 'rocker', 'D')],
+      links: [],
+      loads: [{ id: 'f', name: 'Load', body: 'coupler', point: 'G', force: [0, sideLoad, -30] }],
+      gravity: [0, 0, -9.81],
+      sweep: { driver: { kind: 'joint', id: 'jA' }, from: 0, to: 60, steps: 6 },
+      optimization: goal('motor:jA'),
+    };
+  }
+
+  test('friction worked out from reactions that are not unique is marked as not unique', () => {
+    const res = runSweep(fourBar(40));
+    expect(res.analysis!.redundant).toBeGreaterThan(0);
+    expect(res.analysis!.notUnique).toContain('friction:motor:jA');
+    expect(res.analysis!.notUnique).toContain('withfriction:motor:jA');
+    expect(res.issues.some((i) => i.message.includes('friction share is worked out from those reactions'))).toBe(true);
+    // the motor torque itself is unique and stays usable
+    expect(res.analysis!.notUnique).not.toContain('motor:jA');
+    // with the repeated constraints taken out (a ball and a slide-and-turn joint) nothing is marked
+    const free = fourBar(40);
+    free.joints[3] = { ...free.joints[3], type: 'spherical' };
+    free.joints[2] = { ...free.joints[2], type: 'cylindrical' };
+    const loose = runSweep(free);
+    expect(loose.analysis!.redundant).toBe(0);
+    expect(loose.analysis!.notUnique).toEqual([]);
+    for (const step of loose.steps) expect(Number.isFinite(step.values['friction:motor:jA'])).toBe(true);
+  });
+
+  /**
+   * Slider-crank moved by an actuator in line with the piston, towards top dead centre, at constant
+   * speed. Only the crank has inertia (I about its pivot). Crank angle p, piston at
+   * x = r cos p + sqrt(l^2 - r^2 sin^2 p). Power in = I p' p'' with p' = v / g, p'' = -g' v^2 / g^3,
+   * g = dx/dp. Near top dead centre both grow without limit.
+   */
+  function towardsDeadCentre(stopShort: number, steps: number): { model: Model; power: (s: number) => number; travel: number } {
+    const r = 50, l = 150, I = 0.004 + 1 * 0.025 * 0.025; // kg·m²: about the centre, moved to the pivot
+    const p0 = 60 * DEG;
+    const xOf = (p: number) => r * Math.cos(p) + Math.sqrt(l * l - r * r * Math.sin(p) * Math.sin(p));
+    const x0 = xOf(p0);
+    const travel = r + l - x0;
+    const T = 0.5;
+    const span = travel - stopShort;
+    const model: Model = {
+      name: 'slider-crank to top dead centre',
+      points: [
+        { id: 'O', name: 'O', pos: [0, 0, 0] }, { id: 'A', name: 'A', pos: [r * Math.cos(p0), 0, r * Math.sin(p0)] },
+        { id: 'M', name: 'M', pos: [(r * Math.cos(p0)) / 2, 0, (r * Math.sin(p0)) / 2] },
+        { id: 'B', name: 'B', pos: [x0, 0, 0] }, { id: 'G', name: 'G', pos: [x0 + 300, 0, 0] },
+      ],
+      bodies: [ground, { id: 'crank', name: 'Crank', mass: 1, com: 'M', inertia: [0, 0.004, 0] }, { id: 'rod', name: 'Rod', mass: 0 }, { id: 'piston', name: 'Piston', mass: 0 }],
+      joints: [
+        { id: 'jo', name: 'Main', type: 'revolute', bodyA: GROUND, bodyB: 'crank', point: 'O', axis: [0, 1, 0] },
+        { id: 'ja', name: 'Crank pin', type: 'revolute', bodyA: 'crank', bodyB: 'rod', point: 'A', axis: [0, 1, 0] },
+        { id: 'jb', name: 'Wrist pin', type: 'revolute', bodyA: 'rod', bodyB: 'piston', point: 'B', axis: [0, 1, 0] },
+        { id: 'js', name: 'Bore', type: 'prismatic', bodyA: GROUND, bodyB: 'piston', point: 'B', axis: [1, 0, 0] },
+      ],
+      links: [{ id: 'act', name: 'Actuator', kind: 'actuator', bodyA: GROUND, pointA: 'G', bodyB: 'piston', pointB: 'B' }],
+      loads: [],
+      gravity: [0, 0, 0],
+      sweep: { driver: { kind: 'link', id: 'act' }, from: 0, to: -span, steps },
+      motion: { time: T, profile: 'constant' },
+      optimization: goal('link:act'),
+    };
+    const v = span / T / 1000; // m/s, piston towards the dead centre
+    const power = (s: number) => {
+      // crank angle where the piston has moved by -s: bisection on x(p), which falls as p grows
+      const x = x0 - s;
+      let lo = 0, hi = p0;
+      for (let k = 0; k < 200; k++) {
+        const mid = (lo + hi) / 2;
+        if (xOf(mid) > x) lo = mid; else hi = mid;
+      }
+      const p = (lo + hi) / 2;
+      const q = Math.sqrt(l * l - r * r * Math.sin(p) * Math.sin(p));
+      const g = (-r * Math.sin(p) - (r * r * Math.sin(p) * Math.cos(p)) / q) / 1000; // m per rad
+      const dg = (-r * Math.cos(p) - (r * r * (Math.cos(p) ** 2 - Math.sin(p) ** 2)) / q - (r ** 4 * Math.sin(p) ** 2 * Math.cos(p) ** 2) / q ** 3) / 1000;
+      const rate = v / g; // rad/s
+      const accel = (-dg * v * v) / g ** 3; // rad/s²
+      return I * rate * accel; // W
+    };
+    return { model, power, travel };
+  }
+
+  test('close to a dead centre the acceleration forces still follow the closed form', () => {
+    // stops 0.386 mm short of the dead centre; the last positions are 0.39, 0.89, 1.39 mm from it
+    const { model, power } = towardsDeadCentre(0.386, 62);
+    const res = runSweep(model);
+    expect(res.issues.filter((i) => i.level === 'error')).toEqual([]);
+    expect(res.issues.some((i) => i.message.includes('worked out reliably'))).toBe(false);
+    for (const step of res.steps) {
+      expect(step.ok && step.balanced).toBe(true);
+      const want = power(step.s);
+      expect(Math.abs(step.values['power:link:act'] - want)).toBeLessThan(2e-4 * Math.abs(want) + 1e-9);
+    }
+    // it is a steep climb: the last value is hundreds of times the first
+    expect(Math.abs(power(res.steps[62].s) / power(res.steps[1].s))).toBeGreaterThan(100);
+  });
+
+  test('right up to the dead centre: every figure is either right or named as rough', () => {
+    const { model, power } = towardsDeadCentre(0, 400);
+    const res = runSweep(model);
+    const roughNote = res.issues.find((i) => i.message.includes('worked out reliably'));
+    const named = roughNote ? (roughNote.message.match(/-?\d+(\.\d+)?(e-?\d+)?/g) ?? []).map(Number) : [];
+    let checked = 0;
+    for (const step of res.steps) {
+      const v = step.values['power:link:act'];
+      if (!step.ok || !step.balanced || !Number.isFinite(v)) continue;
+      if (named.some((n) => Math.abs(n - step.s) < 1e-4)) continue;
+      const want = power(step.s);
+      expect(Math.abs(v - want)).toBeLessThan(2e-3 * Math.abs(want) + 1e-9);
+      checked++;
+    }
+    expect(checked).toBeGreaterThan(395);
+  });
+
+  test('a bar at an angle: the inertia matrix from CAD needs its off-diagonal entry to give the right torque', () => {
+    // 2 kg bar, 400 mm long, lying along (1, 0, 1), turned about an axis square to it through its middle.
+    // About its centre I = k (1 - u u^T) with k = m L^2 / 12: Ixx = Izz = k / 2, Iyy = k, Ixz = -k / 2.
+    // Torque = k x angular acceleration.
+    const k = (2 * 0.4 * 0.4) / 12;
+    const e = 400 / Math.SQRT2;
+    const tilted = (inertia: number[] | undefined): Model => ({
+      name: 'tilted bar',
+      points: [{ id: 'A', name: 'A', pos: [0, 0, 0] }, { id: 'B', name: 'B', pos: [e, 0, e] }, { id: 'C', name: 'C', pos: [e / 2, 0, e / 2] }],
+      bodies: [ground, { id: 'bar', name: 'Bar', mass: 2, com: 'C', inertia, bars: [['A', 'B']] }],
+      joints: [{ id: 'h', name: 'Hinge', type: 'revolute', bodyA: GROUND, bodyB: 'bar', point: 'C', axis: [1, 0, -1], motor: true }],
+      links: [],
+      loads: [],
+      gravity: [0, 0, 0],
+      sweep: { driver: { kind: 'joint', id: 'h' }, from: 0, to: 90, steps: 18 },
+      motion: { time: 0.5, profile: 'smooth' },
+      optimization: goal('motor:h'),
+    });
+    const full = runSweep(tilted([k / 2, k, k / 2, 0, -k / 2, 0]));
+    const estimated = runSweep(tilted(undefined));
+    const diagonalOnly = runSweep(tilted([k / 2, k, k / 2]));
+    full.steps.forEach((step, i) => {
+      const { accel } = smooth(Math.PI / 2, 0.5, step.values.time);
+      expect(Math.abs(step.values['motor:h'])).toBeCloseTo(Math.abs(k * accel), 6);
+      expect(estimated.steps[i].values['motor:h']).toBeCloseTo(step.values['motor:h'], 6);
+      // without the off-diagonal entry the bar is a different body with half the inertia about this axis
+      expect(diagonalOnly.steps[i].values['motor:h']).toBeCloseTo(step.values['motor:h'] / 2, 6);
+    });
+  });
+});

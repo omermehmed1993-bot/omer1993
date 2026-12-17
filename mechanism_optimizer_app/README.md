@@ -258,13 +258,24 @@ lever arm). `tests/dynamics.test.ts` covers the building blocks.
 - A part's inertia, where it is not entered, is estimated by spreading its
   mass along its bars (its own, or one from its middle to each point). Enter
   the values from CAD when they matter. Entered values are about the world X,
-  Y and Z directions through the centre of mass, in the drawn position.
+  Y and Z directions through the centre of mass, in the drawn position: the
+  three moments, and for a part that lies at an angle to those directions
+  also the three products, as the entries of the inertia matrix
+  (Ixy = −∫xy dm; some CAD systems list ∫xy dm, the opposite sign). Leaving
+  the products out of such a part gives wrong forces of acceleration.
+- Next to an end of travel or a dead centre the parts move like the square
+  root of the remaining distance. The positions used for speeds and
+  accelerations are then taken closer together until the result stops
+  changing; where that cannot be reached the position is named as rough.
 - Friction is an estimate on top of the force balance, not part of it: the
   joint forces are those without friction, and the loss they cause is put on
   the one actuator or motor that does the moving. Friction acts against the
   motion, so it adds to the effort one way and takes from it the other way;
   "with joint friction" is the larger of the two. Reaction forces are not
-  changed by it.
+  changed by it. A slide rubs by how far it moves along its own line. Where
+  the reactions of the joints are one of several possible answers (repeated
+  constraints), so is the friction worked out from them, and it is marked
+  the same way.
 - Where the loads are not held (a part is free to move under load), no forces
   are given for that position; angles and lengths still are.
 - If the moving actuator forces another actuator to change length (they act on

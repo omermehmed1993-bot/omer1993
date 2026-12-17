@@ -9,7 +9,7 @@
 // actuator's constraint is the force (or torque) it has to supply.
 
 import { addClearance } from './clearance';
-import { effortRate, frictionLoss, frictionOf, inertiaIsUsable, inertialLoadAt, massProps, rateAt, refined, type MassProps, type Neighbours } from './dynamics';
+import { effortRate, frictionLoss, frictionOf, inertiaIsUsable, inertialLoadAt, massProps, rateAt, refined, rotationBetween, type MassProps, type Neighbours } from './dynamics';
 import {
   GROUND,
   type Analysis,
@@ -173,6 +173,7 @@ export function validateModel(model: Model): Issue[] {
   const badFriction = (f: Model['joints'][number]['friction']) =>
     f !== undefined && (!(Number.isFinite(f.mu) && f.mu >= 0) || (f.radius !== undefined && !(Number.isFinite(f.radius) && f.radius >= 0)));
   for (const j of model.joints) {
+    if (!badFriction(j.friction) && frictionOf(j.friction) && j.type !== 'fixed' && j.friction!.mu > 0.5) warn(`Joint "${j.name}" has a friction coefficient above 0.5. The friction figures are a first estimate that suits coefficients up to about 0.2; with this one they are rough.`);
     if (badFriction(j.friction)) err(`Joint "${j.name}": the friction coefficient and the pin radius must be numbers of zero or more.`);
     else if (frictionOf(j.friction) && j.type !== 'prismatic' && j.type !== 'fixed' && !(frictionOf(j.friction)!.radius > 0)) {
       warn(
@@ -183,6 +184,7 @@ export function validateModel(model: Model): Issue[] {
     }
   }
   for (const l of model.links) {
+    if (!badFriction(l.friction) && frictionOf(l.friction) && l.friction!.mu > 0.5) warn(`"${l.name}" has a friction coefficient above 0.5. The friction figures are a first estimate that suits coefficients up to about 0.2; with this one they are rough.`);
     if (badFriction(l.friction)) err(`"${l.name}": the friction coefficient and the bearing radius must be numbers of zero or more.`);
     else if (frictionOf(l.friction) && !(frictionOf(l.friction)!.radius > 0)) {
       warn(`"${l.name}" has a friction coefficient but no bearing radius, so its friction is not counted. Enter the radius of its end bearings.`);
@@ -1320,6 +1322,7 @@ export function runSweep(model: Model): SweepResult {
   });
   const frame = { bodyIds: c.bodyIds, origins: c.origins };
   const hasFriction = model.joints.some((j) => frictionOf(j.friction)) || model.links.some((l) => frictionOf(l.friction));
+  let frictionNotUnique = false;
   // The actuators and motors that do the moving: the moved one itself, and those let go to follow it.
   const working: string[] = [];
   if (c.driveEffort) working.push(c.driveEffort.tag);
@@ -1336,11 +1339,20 @@ export function runSweep(model: Model): SweepResult {
   if (hasFriction && worker) {
     c.series.push({ key: `friction:${worker.key}`, label: `${worker.label}, friction share`, unit: worker.unit, group: 'effort' });
     c.series.push({ key: `withfriction:${worker.key}`, label: `${worker.label} with joint friction`, unit: worker.unit, group: 'effort' });
+    // Friction is worked out from the forces the joints carry. Where those are one of several
+    // possible answers, so is the friction.
+    const loose = new Set(analysis.notUnique);
+    frictionNotUnique =
+      model.joints.some((j) => j.type !== 'fixed' && frictionOf(j.friction) && loose.has(`reaction:${j.id}`)) ||
+      model.links.some((l) => frictionOf(l.friction) && loose.has(`link:${l.id}`));
+    if (frictionNotUnique) analysis.notUnique.push(`friction:${worker.key}`, `withfriction:${worker.key}`);
   }
   const needRates = !!motion || (hasFriction && !!worker);
   const extra = motion ? new Float64Array(c.n) : null;
   const hold = newState(c);
   let noRates = 0;
+  /** Positions where the speeds and accelerations of the parts could be formed, but not reliably. */
+  const rough: number[] = [];
   /** The pose at driver value `v`, solved from the pose held in `hold`; `st` is left as `hold`. */
   const poseAt = (v: number): BodyPose[] | null => {
     setDriver(v);
@@ -1356,19 +1368,62 @@ export function runSweep(model: Model): SweepResult {
   const neighbours = (s: number): Neighbours | null => {
     hold.p.set(st.p);
     hold.R.set(st.R);
+    const here = snapshot(c, st);
     let found: Neighbours | null = null;
+    let sure = false;
     let h = c.driverUnit === 'deg' ? 0.5 : 1e-3 * c.Lc;
-    for (let attempt = 0; attempt < 5 && !found; attempt++, h /= 4) {
+    // Close to an end of travel or a dead centre the parts move like the square root of the distance
+    // to it, and differences across a distance that is not small against that distance are wrong.
+    // The distance is halved until the estimate of the accelerations stops changing.
+    for (let attempt = 0; attempt < 9 && !sure; attempt++, h /= 2) {
       const after = poseAt(s + h);
       const before = after && poseAt(s - h);
       if (!after || !before) continue;
       found = { before, after, h };
       const far = poseAt(s + 2 * h);
       const back = far && poseAt(s - 2 * h);
-      if (far && back) found.wide = { before: back, after: far, h: 2 * h };
+      if (far && back) {
+        found.wide = { before: back, after: far, h: 2 * h };
+        sure = settled(here, found);
+      }
     }
     setDriver(s);
+    if (found && !sure) rough.push(s);
     return found;
+  };
+  /**
+   * Whether the differences across h and across 2h agree on how the parts accelerate: the part of
+   * the estimate that their combination removes is under a thousandth of the estimate itself.
+   */
+  const settled = (here: BodyPose[], nb: Neighbours): boolean => {
+    const wide = nb.wide;
+    if (!wide) return false;
+    const unit = c.driverUnit === 'deg' ? 180 / Math.PI : c.Lc; // a change of the driver over which the motion changes character
+    let size = 0;
+    let off = 0;
+    for (let i = 0; i < here.length; i++) {
+      for (let a = 0; a < 3; a++) {
+        const p = here[i].p[a];
+        const near = (nb.after[i].p[a] - 2 * p + nb.before[i].p[a]) / (nb.h * nb.h);
+        const far = (wide.after[i].p[a] - 2 * p + wide.before[i].p[a]) / (wide.h * wide.h);
+        const speed = Math.abs(nb.after[i].p[a] - nb.before[i].p[a]) / (2 * nb.h);
+        size = Math.max(size, Math.abs(near), speed / unit);
+        off = Math.max(off, Math.abs(near - far) / 3);
+      }
+      // turning, as a length at the size of the mechanism
+      const w0 = rotationBetween(nb.before[i].R, here[i].R);
+      const w1 = rotationBetween(here[i].R, nb.after[i].R);
+      const W0 = rotationBetween(wide.before[i].R, here[i].R);
+      const W1 = rotationBetween(here[i].R, wide.after[i].R);
+      for (let a = 0; a < 3; a++) {
+        const near = ((w1[a] - w0[a]) / (nb.h * nb.h)) * c.Lc;
+        const far = ((W1[a] - W0[a]) / (wide.h * wide.h)) * c.Lc;
+        const speed = (Math.abs(w0[a] + w1[a]) / (2 * nb.h)) * c.Lc;
+        size = Math.max(size, Math.abs(near), speed / unit);
+        off = Math.max(off, Math.abs(near - far) / 3);
+      }
+    }
+    return off <= 1e-3 * size;
   };
 
   const { from, to } = model.sweep;
@@ -1657,7 +1712,7 @@ export function runSweep(model: Model): SweepResult {
     const subject = what.length > 0 ? what.join(' and ') : 'the reactions of the joints involved';
     issues.push({
       level: 'warning',
-      message: `${analysis.redundant} ${plural(analysis.redundant, 'constraint repeats', 'constraints repeat')} what other joints already enforce. ${subject[0].toUpperCase()}${subject.slice(1)} are therefore one of several possible answers and cannot be used as a goal or a limit. Every other value is unique.`,
+      message: `${analysis.redundant} ${plural(analysis.redundant, 'constraint repeats', 'constraints repeat')} what other joints already enforce. ${subject[0].toUpperCase()}${subject.slice(1)} are therefore one of several possible answers and cannot be used as a goal or a limit.${frictionNotUnique ? ' The friction share is worked out from those reactions, so it is one of several possible values as well.' : ''} Every other value is unique.`,
     });
   }
   const nameOf = (id: string): string =>
@@ -1678,13 +1733,21 @@ export function runSweep(model: Model): SweepResult {
   if (noRates > 0) {
     issues.push({
       level: 'warning',
-      message: `At ${noRates} ${plural(noRates, 'position', 'positions')} at the very end of travel the speed of the parts could not be worked out, so ${motion ? 'the forces there are those of slow motion' : 'no friction is given there'}.`,
+      message: `At ${noRates} ${plural(noRates, 'position', 'positions')} at the very end of travel the speed of the parts could not be worked out, so ${motion ? 'the forces of acceleration are left out there' : 'no friction is given there'}.`,
+    });
+  }
+  if (rough.length > 0) {
+    const where = [...new Set(rough.map((v) => Number(v.toPrecision(6))))].sort((p, q) => p - q);
+    const shown = where.length > 4 ? `${where.slice(0, 4).join(', ')} and ${where.length - 4} more` : where.join(', ');
+    issues.push({
+      level: 'warning',
+      message: `At ${shown} ${c.driverUnit}, next to an end of travel or a dead centre, the parts speed up too sharply for their speeds and accelerations to be worked out reliably. ${motion ? 'The forces of acceleration' : 'The friction figures'} there are rough.`,
     });
   }
   if ((hasFriction || motion) && working.length > 1) {
     issues.push({
       level: 'warning',
-      message: `${list(working.map((key) => (c.series.find((x) => x.key === key)?.label ?? key).replace(/ (force|torque)$/, '')))} all move during this motion, so ${hasFriction ? 'the friction in the joints cannot be put on one of them and is left out' : 'no speed or power is given for any one of them'}. Move one actuator at a time to see it.`,
+      message: `${list(working.map((key) => (c.series.find((x) => x.key === key)?.label ?? key).replace(/ (force|torque)$/, '')))} ${working.length === 2 ? 'both' : 'all'} move during this motion, so ${[motion ? 'speed and power' : '', hasFriction ? 'the friction in the joints' : ''].filter(Boolean).join(' and ')} cannot be put on one of them and ${motion ? 'are' : 'is'} left out. Move one actuator at a time to see ${motion && hasFriction ? 'them' : 'it'}.`,
     });
   }
   if (motion) {

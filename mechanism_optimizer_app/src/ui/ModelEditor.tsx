@@ -62,7 +62,8 @@ function withShape(b: Body, shape: string[]): Body {
 /** A joint, rod or actuator with this friction; nothing entered drops the key. */
 function withFriction<T extends Joint | Link>(x: T, mu: number | undefined, radius: number | undefined): T {
   const { friction: _old, ...rest } = x;
-  if (mu === undefined && radius === undefined) return rest as T;
+  // No coefficient and no radius: nothing entered. A radius alone is kept, so the fields can be filled in either order.
+  if ((mu === undefined || mu === 0) && radius === undefined) return rest as T;
   const friction: Friction = radius === undefined ? { mu: mu ?? 0 } : { mu: mu ?? 0, radius };
   return { ...rest, friction } as T;
 }
@@ -79,7 +80,7 @@ function FrictionRow(props: { name: string; friction: Friction | undefined; radi
         min={0}
         step={0.01}
         hint
-        value={f?.mu}
+        value={f && f.mu > 0 ? f.mu : undefined}
         onChange={(mu) => props.onChange(mu, f?.radius)}
       />
       {props.radius && (
@@ -101,37 +102,59 @@ function FrictionRow(props: { name: string; friction: Friction | undefined; radi
 }
 
 /**
- * Moments of inertia of a part about its centre of mass. Empty fields show the estimate that is used;
- * entering one value keeps the estimate for the other two, clearing one goes back to the estimate.
+ * Inertia of a part about its centre of mass: the three moments and the three products, as the
+ * entries of the inertia matrix along the world axes in the drawn position. Empty fields show the
+ * estimate that is used. Entering one value keeps the estimate for the others; clearing a moment
+ * goes back to the estimate, clearing a product sets it to zero.
  */
 function InertiaRow(props: { model: Model; body: Body; onChange: (inertia: number[] | undefined) => void }) {
   const { model, body } = props;
   const est = massProps(model, { ...body, inertia: undefined });
-  const guess: Vec3 = est ? [est.inertia[0], est.inertia[4], est.inertia[8]] : [0, 0, 0];
+  // moments Ixx, Iyy, Izz, then the matrix entries Ixy, Ixz, Iyz
+  const guess = est ? [est.inertia[0], est.inertia[4], est.inertia[8], est.inertia[1], est.inertia[2], est.inertia[5]] : [0, 0, 0, 0, 0, 0];
   const tidy = (v: number) => Number(v.toPrecision(4));
+  const set = (i: number, v: number) => {
+    const next = [0, 1, 2, 3, 4, 5].map((k) => (body.inertia ? body.inertia[k] ?? 0 : guess[k]));
+    next[i] = v;
+    props.onChange(next.slice(3).every((x) => x === 0) ? next.slice(0, 3) : next);
+  };
   return (
-    <div className="field-row">
-      <span className="field-label">Inertia</span>
-      {(['X', 'Y', 'Z'] as const).map((axis, i) => (
-        <OptionalNum
-          key={axis}
-          label={`${body.name} moment of inertia about ${axis} through its centre of mass (kg·m²)`}
-          placeholder={est ? String(tidy(guess[i])) : 'auto'}
-          min={0}
-          step={0.001}
-          hint
-          value={body.inertia?.[i]}
-          onChange={(v) => {
-            if (v === undefined) return props.onChange(undefined);
-            // editing a moment by hand keeps the other two and drops any off-diagonal entries that came with a shape
-            const next = (body.inertia ?? guess.map(tidy)).slice(0, 3);
-            next[i] = v;
-            props.onChange(next);
-          }}
-        />
-      ))}
-      <span className="field-label">kg·m² about X, Y, Z{body.inertia ? '' : ', estimated'}</span>
-    </div>
+    <>
+      <div className="field-row">
+        <span className="field-label">Inertia</span>
+        {(['X', 'Y', 'Z'] as const).map((axis, i) => (
+          <OptionalNum
+            key={axis}
+            label={`${body.name} moment of inertia about ${axis} through its centre of mass (kg·m²)`}
+            placeholder={est ? String(tidy(guess[i])) : 'auto'}
+            min={0}
+            step={0.001}
+            hint
+            value={body.inertia?.[i]}
+            onChange={(v) => (v === undefined ? props.onChange(undefined) : set(i, v))}
+          />
+        ))}
+        <span className="field-label">kg·m² about X, Y, Z{body.inertia ? '' : ', estimated'}</span>
+      </div>
+      <div className="field-row">
+        <span className="field-label">Products</span>
+        {(['XY', 'XZ', 'YZ'] as const).map((pair, i) => (
+          <OptionalNum
+            key={pair}
+            label={`${body.name} product of inertia ${pair}, as the entry of the inertia matrix (kg·m²)`}
+            placeholder={body.inertia ? '0' : est ? String(tidy(guess[3 + i])) : 'auto'}
+            step={0.001}
+            hint
+            value={body.inertia?.[3 + i]}
+            onChange={(v) => {
+              if (v !== undefined) set(3 + i, v);
+              else if (body.inertia) set(3 + i, 0);
+            }}
+          />
+        ))}
+        <span className="field-label">kg·m², XY, XZ, YZ as matrix entries (−∫xy dm)</span>
+      </div>
+    </>
   );
 }
 
