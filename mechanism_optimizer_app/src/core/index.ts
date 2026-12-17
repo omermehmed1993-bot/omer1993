@@ -17,7 +17,7 @@ export {
   type Sensitivity,
 } from './optimize';
 export { PRESETS, armPreset, legPreset, gripperPreset, spatialPreset, excavatorPreset, platformPreset } from './presets';
-export { CLEARANCE_KEY, PIVOT_TRIM, clearanceAt, clearanceSetup, partBars, segmentDistance, type ClearanceSetup } from './clearance';
+export { CLEARANCE_KEY, PIVOT_TRIM, clearanceAt, clearanceSetup, gapOfPair, partBars, segmentDistance, type ClearanceSetup } from './clearance';
 export { outlinePoints, skeleton } from './shape';
 export {
   GOAL_MATCH,

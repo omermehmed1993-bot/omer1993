@@ -17,6 +17,7 @@ export function groupThousands(s: string): string {
 
 export function percentChange(before: number, after: number): string {
   if (!Number.isFinite(before) || !Number.isFinite(after) || before === 0) return '';
+  if (before * after < 0) return ''; // a percentage of a value that changed sign says nothing
   const p = ((after - before) / Math.abs(before)) * 100;
   const a = Math.abs(p);
   const digits = a < 10 ? 1 : 0;

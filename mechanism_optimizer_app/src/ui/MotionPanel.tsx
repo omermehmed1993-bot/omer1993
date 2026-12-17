@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { CLEARANCE_KEY, PIVOT_TRIM, suggestRelaxation, type Model, type SeriesInfo, type SweepResult, type TravelCheck } from '../core';
+import { CLEARANCE_KEY, PIVOT_TRIM, gapOfPair, suggestRelaxation, type Model, type SeriesInfo, type SweepResult, type TravelCheck } from '../core';
 import { Num, OptionalNum, Pick, type Option } from './fields';
 import { fmt } from './format';
 import { LineChart } from './LineChart';
@@ -42,8 +42,14 @@ export function gapText(clearance: number): string {
 
 const CLEARANCE_ROWS = 6;
 
+/** Two checked items, named 'body:<id>' or 'link:<id>'. */
+export interface Pair {
+  a: string;
+  b: string;
+}
+
 /** The pairs of checked parts, closest first; a row click shows that position. */
-function ClearanceTable(props: { result: SweepResult; onStep: (i: number) => void }) {
+function ClearanceTable(props: { result: SweepResult; onStep: (i: number) => void; pair: Pair | null; onPair: (pair: Pair | null) => void }) {
   const { result } = props;
   const rows = result.clearance.slice(0, CLEARANCE_ROWS);
   const more = result.clearance.length - rows.length;
@@ -62,8 +68,21 @@ function ClearanceTable(props: { result: SweepResult; onStep: (i: number) => voi
           {rows.map((p) => {
             const over = p.min < 0;
             const at = result.steps[p.step]?.s;
+            const picked = props.pair?.a === p.a && props.pair?.b === p.b;
             return (
-              <tr key={`${p.a}|${p.b}`} className={over ? 'is-overlap' : ''} onClick={() => props.onStep(p.step)} title="Show this position">
+              <tr
+                key={`${p.a}|${p.b}`}
+                className={(over ? 'is-overlap' : '') + (picked ? ' is-picked' : '')}
+                aria-selected={picked}
+                onClick={() => {
+                  if (picked) props.onPair(null);
+                  else {
+                    props.onStep(p.step);
+                    props.onPair({ a: p.a, b: p.b });
+                  }
+                }}
+                title={picked ? 'Back to the closest pair of all' : 'Show these two where they are closest'}
+              >
                 <td>
                   {p.nameA} – {p.nameB}
                   {over && (
@@ -185,6 +204,9 @@ export function MotionPanel(props: {
   compare: SweepResult | null;
   stepIndex: number;
   onStep: (i: number) => void;
+  /** The pair picked in the clearance table, if any. */
+  pair: Pair | null;
+  onPair: (pair: Pair | null) => void;
   seriesKey: string;
   onSeries: (key: string) => void;
 }) {
@@ -220,6 +242,7 @@ export function MotionPanel(props: {
     }
     return key;
   };
+  const pairGap = props.pair && step ? gapOfPair(model, result, props.stepIndex, props.pair.a, props.pair.b) : null;
 
   return (
     <div className="panel-body">
@@ -383,7 +406,7 @@ export function MotionPanel(props: {
         </section>
       )}
 
-      {result.clearance.length > 0 && <ClearanceTable result={result} onStep={props.onStep} />}
+      {result.clearance.length > 0 && <ClearanceTable result={result} onStep={props.onStep} pair={props.pair} onPair={props.onPair} />}
 
       {step && result.series.length > 0 && (
         <section className="block">
@@ -391,9 +414,16 @@ export function MotionPanel(props: {
             At {fmt(step.s)} {result.driverUnit}
           </h2>
           {!step.ok && <p className="issue issue-error">The mechanism cannot reach this position.</p>}
+          {step.ok && pairGap && props.pair && (
+            <p className="now">
+              Picked: {partName(props.pair.a)} – {partName(props.pair.b)},{' '}
+              <strong className={pairGap.clearance < 0 ? 'is-overlap' : ''}>{gapText(pairGap.clearance)}</strong> (shown in the 3D
+              view)
+            </p>
+          )}
           {step.ok && step.closest && (
             <p className="now">
-              Closest: {partName(step.closest.a)} – {partName(step.closest.b)},{' '}
+              Closest of all: {partName(step.closest.a)} – {partName(step.closest.b)},{' '}
               <strong className={step.closest.clearance < 0 ? 'is-overlap' : ''}>{gapText(step.closest.clearance)}</strong>
             </p>
           )}

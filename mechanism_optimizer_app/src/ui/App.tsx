@@ -51,6 +51,8 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
   const [fitNonce, setFitNonce] = useState(0);
   const [selectedPoint, setSelectedPoint] = useState<string | null>(null);
   const [stepIndex, setStepIndex] = useState(0);
+  /** A pair of parts picked in the clearance table: its gap is shown instead of the closest pair overall. */
+  const [gapPair, setGapPair] = useState<{ a: string; b: string } | null>(null);
   const [playing, setPlaying] = useState(false);
   const [rightTab, setRightTab] = useState<'motion' | 'optimize'>('motion');
   const [seriesKey, setSeriesKey] = useState('');
@@ -189,6 +191,7 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
               onSelectPoint={setSelectedPoint}
               compare={baselineModel && baselineResult && baselineResult.steps.length > 0 ? { model: baselineModel, result: baselineResult } : null}
               variables={rightTab === 'optimize' ? model.optimization.variables : undefined}
+              gapPair={rightTab === 'motion' ? gapPair : null}
               fitKey={`${presetId}:${fitNonce}`}
             />
             {model.points.length === 0 && (
@@ -248,6 +251,8 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
                 setPlaying(false);
                 setStepIndex(i);
               }}
+              pair={gapPair}
+              onPair={setGapPair}
               seriesKey={activeSeries}
               onSeries={setSeriesKey}
             />

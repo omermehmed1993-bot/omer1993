@@ -18,6 +18,8 @@ export interface ViewportProps {
   compare?: { model: Model; result: SweepResult } | null;
   /** Coordinates the optimiser may move: draw each point's allowed range as a faint box/segment. */
   variables?: DesignVar[];
+  /** Two checked items ('body:<id>' or 'link:<id>') whose gap to show instead of the closest pair overall. */
+  gapPair?: { a: string; b: string } | null;
   /** When this string changes, re-frame the camera to fit the whole mechanism. */
   fitKey: string;
 }
@@ -61,6 +63,8 @@ function clampStep(result: SweepResult | null, i: number): number {
 
 export function Viewport(props: ViewportProps): JSX.Element {
   const { model, result, stepIndex, selectedPoint, onSelectPoint, compare, variables, fitKey } = props;
+  const gapA = props.gapPair?.a ?? null;
+  const gapB = props.gapPair?.b ?? null;
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasHostRef = useRef<HTMLDivElement>(null);
   const selLabelRef = useRef<HTMLDivElement>(null);
@@ -359,9 +363,10 @@ export function Viewport(props: ViewportProps): JSX.Element {
     stepRef.current = s;
     const v = viewRef.current;
     if (!v) return;
+    v.setGapPair(gapA && gapB ? { a: gapA, b: gapB } : null);
     v.setStep(s);
     ctxRef.current?.requestRender();
-  }, [stepIndex, result, view]);
+  }, [stepIndex, result, view, gapA, gapB]);
 
   // ---- selection -------------------------------------------------------------------------
   useEffect(() => {

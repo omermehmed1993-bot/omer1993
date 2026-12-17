@@ -738,6 +738,12 @@ select {
 .values.clearance th.n {
   text-align: right;
 }
+.values.clearance tbody tr {
+  cursor: pointer;
+}
+.values.clearance tr.is-picked td {
+  background: var(--accent-soft);
+}
 
 /* ---------- how far a result can be trusted ---------- */
 .confidence {

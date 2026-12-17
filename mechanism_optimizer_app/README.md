@@ -241,6 +241,13 @@ lever arm). `tests/dynamics.test.ts` covers the building blocks.
   out of their comparison: a ball around the point for a hinge, ball joint,
   weld or rod end, and the whole line for a slide. Two bars on one pin are
   therefore reported once they fold to within about 19 degrees of each other.
+  Which parts share a joint follows from what the joints connect, not from
+  where they are drawn: parts on one pin share it (also through a third part
+  on that pin), parts welded together count as one for the joints on either,
+  and a slide joins only its own two parts. Two pivots that merely lie at one
+  place in the drawn position are two pivots. Ground is the exception to the
+  welds: a part welded to Ground does not share the joints that other parts
+  have with Ground, unless it is welded at that very point.
   If two parts overlap in every position, the shapes are the likely cause, not
   the motion, and the message says so.
 - Speeds and accelerations come from the positions just before and after each

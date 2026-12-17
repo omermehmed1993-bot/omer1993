@@ -566,6 +566,9 @@ export function ModelEditor(props: {
                     </div>
                     <OutlinePoints model={model} body={b} onChange={(shape) => edit((q) => withShape(q, shape))} />
                     <OwnBars model={model} body={b} onChange={(bars) => edit((q) => withBars(q, bars))} />
+                    {(b.bars?.length ?? 0) > 0 && !(b.radius !== undefined && b.radius > 0) && (
+                      <p className="hint">The bars count only once the part has a bar radius.</p>
+                    )}
                   </li>
                 );
               })}

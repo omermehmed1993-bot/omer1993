@@ -138,38 +138,116 @@ export function clearanceSetup(model: Model): ClearanceSetup {
   for (const p of model.points) for (const q of model.points) size = Math.max(size, gap(p.pos, q.pos));
   const tol = 1e-6 * Math.max(1, size);
 
-  // Places where parts are joined, and which parts meet there. Joints and rod ends at one point
-  // are one place: an actuator mounted where a bracket is welded to an arm meets the arm too.
-  const pins: { at: Vec3; parts: Set<string>; meetings: Meeting[] }[] = [];
-  const pin = (at: Vec3 | undefined, meeting: Meeting | null, ...parts: string[]) => {
-    if (!at || !meeting) return;
-    let found = pins.find((x) => gap(x.at, at) <= tol);
-    if (!found) {
-      found = { at, parts: new Set(), meetings: [] };
-      pins.push(found);
+  // Parts welded together move as one. Ground is left out: what is welded to ground is a
+  // separate thing standing in the world, not a piece of whatever else is mounted on ground.
+  const groupOf = new Map<string, string>(model.bodies.map((b) => [b.id, b.id]));
+  const group = (id: string): string => {
+    let g = id;
+    for (;;) {
+      const up = groupOf.get(g);
+      if (up === undefined || up === g) return g;
+      g = up;
     }
-    for (const id of parts) found.parts.add(id);
-    const known = found.meetings.some((m) => m.at.body === meeting.at.body && !m.along === !meeting.along && (!m.along || gap(m.along.pos, meeting.along!.pos) <= tol));
-    if (!known) found.meetings.push(meeting);
   };
+  for (const j of model.joints) {
+    if (j.type !== 'fixed' || j.bodyA === GROUND || j.bodyB === GROUND) continue;
+    const ga = group(j.bodyA);
+    const gb = group(j.bodyB);
+    if (ga !== gb) groupOf.set(ga, gb);
+  }
+
+  // A mount is a point on a part where something is attached: one side of a hinge, ball joint or
+  // weld, or the end of a rod. Two mounts are the same pin when a joint holds them together, or
+  // when they are the same point of the same rigid part. Pins are therefore told apart by what
+  // they connect, not by where they are drawn: two pivots that only happen to lie at one place in
+  // the drawn position stay two pivots.
+  interface Mount {
+    body: string;
+    pos: Vec3;
+    pin: number; // index of the mount that stands for its pin
+    items: string[]; // what is attached here directly
+  }
+  const mounts: Mount[] = [];
+  const rootOf = (i: number): number => {
+    while (mounts[i].pin !== i) i = mounts[i].pin;
+    return i;
+  };
+  const tie = (i: number, j: number) => {
+    const a = rootOf(i);
+    const b = rootOf(j);
+    if (a !== b) mounts[Math.max(a, b)].pin = Math.min(a, b);
+  };
+  const mount = (body: string, at: Vec3, ...items: string[]): number => {
+    mounts.push({ body, pos: at, pin: mounts.length, items });
+    return mounts.length - 1;
+  };
+  const slides: { meeting: Meeting; a: string; b: string }[] = [];
   for (const j of model.joints) {
     const at = pos.get(j.point);
     if (!at) continue;
-    const slides = j.type === 'prismatic' || j.type === 'cylindrical';
     const n = Math.hypot(j.axis[0], j.axis[1], j.axis[2]);
-    const meeting: Meeting =
-      slides && n > 0
-        ? // the line is fixed in the first part; the second part's joint point stays on it
-          { at: { body: j.bodyA, pos: at }, along: { body: j.bodyA, pos: [at[0] + j.axis[0] / n, at[1] + j.axis[1] / n, at[2] + j.axis[2] / n] } }
-        : { at: { body: j.bodyB, pos: at } };
-    pin(at, meeting, `body:${j.bodyA}`, `body:${j.bodyB}`);
+    if ((j.type === 'prismatic' || j.type === 'cylindrical') && n > 0) {
+      // The line is fixed in the first part and the second part's joint point stays on it. Where
+      // along the line the point is drawn says nothing, so a slide is never the same pin as
+      // anything else: it joins only the two parts it is between.
+      slides.push({
+        meeting: { at: { body: j.bodyA, pos: at }, along: { body: j.bodyA, pos: [at[0] + j.axis[0] / n, at[1] + j.axis[1] / n, at[2] + j.axis[2] / n] } },
+        a: j.bodyA,
+        b: j.bodyB,
+      });
+      continue;
+    }
+    tie(mount(j.bodyA, at, `body:${j.bodyA}`), mount(j.bodyB, at, `body:${j.bodyB}`));
   }
   for (const l of model.links) {
     const a = pos.get(l.pointA);
     const b = pos.get(l.pointB);
-    pin(a, a ? { at: { body: l.bodyA, pos: a } } : null, `link:${l.id}`, `body:${l.bodyA}`);
-    pin(b, b ? { at: { body: l.bodyB, pos: b } } : null, `link:${l.id}`, `body:${l.bodyB}`);
+    if (a) mount(l.bodyA, a, `link:${l.id}`, `body:${l.bodyA}`);
+    if (b) mount(l.bodyB, b, `link:${l.id}`, `body:${l.bodyB}`);
   }
+  for (let i = 0; i < mounts.length; i++) {
+    for (let j = i + 1; j < mounts.length; j++) {
+      if (group(mounts[i].body) === group(mounts[j].body) && gap(mounts[i].pos, mounts[j].pos) <= tol) tie(i, j);
+    }
+  }
+  // Per pin: where it is, what is attached to it directly, and which rigid groups it sits on.
+  const pins = new Map<number, { meeting: Meeting; direct: Set<string>; groups: Set<string> }>();
+  mounts.forEach((m, i) => {
+    const root = rootOf(i);
+    let found = pins.get(root);
+    if (!found) {
+      found = { meeting: { at: { body: mounts[root].body, pos: mounts[root].pos } }, direct: new Set(), groups: new Set() };
+      pins.set(root, found);
+    }
+    for (const id of m.items) found.direct.add(id);
+    if (m.body !== GROUND) found.groups.add(group(m.body));
+  });
+  const bodyOf = (item: string): string | null => (item.startsWith('body:') ? item.slice(5) : null);
+  /** Whether the item is on the pin: attached to it, or welded to a part that is. */
+  const onPin = (pin: { direct: Set<string>; groups: Set<string> }, item: string): boolean => {
+    if (pin.direct.has(item)) return true;
+    const body = bodyOf(item);
+    return body !== null && pin.groups.has(group(body));
+  };
+  /** The places where two checked items are joined. */
+  const meetingsOf = (a: string, b: string): Meeting[] => {
+    const ba = bodyOf(a);
+    const bb = bodyOf(b);
+    // Two parts welded to each other are compared everywhere except at the welds themselves.
+    const welded = ba !== null && bb !== null && group(ba) === group(bb);
+    const out: Meeting[] = [];
+    for (const pin of pins.values()) {
+      if (welded ? pin.direct.has(a) && pin.direct.has(b) : onPin(pin, a) && onPin(pin, b)) out.push(pin.meeting);
+    }
+    if (ba !== null && bb !== null && !welded) {
+      for (const s of slides) {
+        const ga = s.a === GROUND ? null : group(s.a);
+        const gb = s.b === GROUND ? null : group(s.b);
+        if ((group(ba) === ga && group(bb) === gb) || (group(ba) === gb && group(bb) === ga)) out.push(s.meeting);
+      }
+    }
+    return out;
+  };
 
   for (const b of model.bodies) {
     const radius = radiusOf(b.radius);
@@ -189,8 +267,7 @@ export function clearanceSetup(model: Model): ClearanceSetup {
   const pairs: ClearanceSetup['pairs'] = [];
   for (let i = 0; i < items.length; i++) {
     for (let j = i + 1; j < items.length; j++) {
-      const meetings = pins.filter((x) => x.parts.has(items[i].id) && x.parts.has(items[j].id)).flatMap((x) => x.meetings);
-      pairs.push({ i, j, meetings });
+      pairs.push({ i, j, meetings: meetingsOf(items[i].id, items[j].id) });
     }
   }
   return { items, pairs };
@@ -309,6 +386,30 @@ export function clearanceAt(
     }
   });
   return best;
+}
+
+const setups = new WeakMap<Model, ClearanceSetup>();
+
+/**
+ * The gap between two named items ('body:<id>' or 'link:<id>') at one position of a sweep of the
+ * model: their clearance and the nearest points on their surfaces. Null when the position is not
+ * reached, the two are not both checked, or nothing of them lies outside the joints they share.
+ */
+export function gapOfPair(model: Model, res: SweepResult, stepIndex: number, a: string, b: string): ClosestPair | null {
+  const step = res.steps[stepIndex];
+  if (!step || !step.ok) return null;
+  let setup = setups.get(model);
+  if (!setup) {
+    setup = clearanceSetup(model);
+    setups.set(model, setup);
+  }
+  const pair = setup.pairs.find((x) => {
+    const ia = setup.items[x.i].id;
+    const ib = setup.items[x.j].id;
+    return (ia === a && ib === b) || (ia === b && ib === a);
+  });
+  if (!pair) return null;
+  return clearanceAt({ items: setup.items, pairs: [pair] }, res.bodyIds, res.origins, step.poses, new Float64Array(1));
 }
 
 /** Key of the series that holds the smallest clearance between any two checked parts. */

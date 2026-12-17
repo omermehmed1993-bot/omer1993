@@ -200,8 +200,13 @@ export function validateModel(model: Model): Issue[] {
     for (const id of b.shape ?? []) {
       if (!points.has(id)) err(`Part "${b.name}" has an outline point that does not exist. Remove it from the part's outline.`);
     }
-    for (const [p, q] of b.bars ?? []) {
-      if (!points.has(p) || !points.has(q)) err(`Part "${b.name}" has a bar to a point that does not exist. Remove that bar.`);
+    const bars: unknown = b.bars ?? [];
+    if (!Array.isArray(bars)) err(`Part "${b.name}" has bars that are not a list. Remove them and add the bars again.`);
+    else {
+      for (const bar of bars as unknown[]) {
+        if (!Array.isArray(bar) || bar.length !== 2) err(`Part "${b.name}" has a bar that is not a pair of points. Remove that bar.`);
+        else if (!points.has(bar[0]) || !points.has(bar[1])) err(`Part "${b.name}" has a bar to a point that does not exist. Remove that bar.`);
+      }
     }
   }
   for (const l of model.links) {

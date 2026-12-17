@@ -650,4 +650,128 @@ describe('found by the review of the clearance check', () => {
     const onGround: Model = { ...arm, bodies: arm.bodies.map((b) => (b.id === GROUND ? { ...b, radius: 10 } : b)) };
     expect(validateModel(onGround).some((i) => i.level === 'warning' && i.message.includes('Ground is not checked'))).toBe(true);
   });
+
+  // ---- found by the second review: pins are told apart by what they connect ----
+
+  const blank = { links: [], gravity: [0, 0, 0] as Vec3 };
+  const noGoal = (metric: string) => ({ variables: [], objective: { metric, aggregate: 'peak' as const, goal: 'min' as const }, constraints: [] });
+
+  test('a slide whose point is drawn on another part\'s pivot does not hide that part', () => {
+    // A is a bar at 45 degrees on a pivot at the origin. B is an upright on a slide along X whose joint
+    // point is drawn at the same origin. B's upright (x = s, z from 0 to 100) crosses A's bar at
+    // (s, 0, s) until s = 100, so the two axes touch and the parts overlap by both radii.
+    const model: Model = {
+      name: 'slide through a pivot', ...blank,
+      points: [
+        { id: 'O', name: 'O', pos: [0, 0, 0] }, { id: 'TA', name: 'TA', pos: [200, 0, 200] }, { id: 'S', name: 'S', pos: [0, 0, 0] },
+        { id: 'B0', name: 'B0', pos: [0, 0, 0] }, { id: 'BT', name: 'BT', pos: [0, 0, 100] },
+      ],
+      bodies: [
+        { id: GROUND, name: 'Ground', mass: 0 },
+        { id: 'A', name: 'A', mass: 0, radius: 10 },
+        { id: 'B', name: 'B', mass: 0, radius: 10, bars: [['B0', 'BT']] },
+      ],
+      joints: [
+        { id: 'h', name: 'Hinge', type: 'revolute', bodyA: GROUND, bodyB: 'A', point: 'O', axis: [0, 1, 0], motor: true },
+        { id: 's', name: 'Slide', type: 'prismatic', bodyA: GROUND, bodyB: 'B', point: 'S', axis: [1, 0, 0], motor: true },
+      ],
+      loads: [{ id: 'f', name: 'Load', body: 'A', point: 'TA', force: [0, 0, -10] }],
+      sweep: { driver: { kind: 'joint', id: 's' }, from: 0, to: 150, steps: 15 },
+      optimization: noGoal('motor:s'),
+    };
+    const expected = (s: number) => Math.max(0, s - 100) / Math.SQRT2 - 20;
+    for (const sx of [0, -0.01, -300]) {
+      model.points[2].pos = [sx, 0, 0]; // where along its line the slide's point is drawn says nothing
+      const res = runSweep(model);
+      res.steps.forEach((step) => expect(step.values[CLEARANCE_KEY]).toBeCloseTo(expected(step.s), 8));
+    }
+  });
+
+  test('two pivots that only lie at one place in the drawn position stay two pivots', () => {
+    // A lies along X on a ground pivot at the origin. B hangs on a carrier C that turns about a point
+    // 300 mm below; B's pivot on C is drawn at the origin too, and B points away from C's pivot from
+    // 300 to 600 mm. Turned by t, B's axis crosses the X axis at x = 300 tan t, on A's bar: -20 throughout.
+    const model: Model = {
+      name: 'two pivots at one place', ...blank,
+      points: [
+        { id: 'O', name: 'O', pos: [0, 0, 0] }, { id: 'T', name: 'T', pos: [400, 0, 0] },
+        { id: 'H', name: 'H', pos: [0, 0, -300] }, { id: 'BT', name: 'BT', pos: [0, 0, 300] },
+      ],
+      bodies: [
+        { id: GROUND, name: 'Ground', mass: 0 },
+        { id: 'A', name: 'A', mass: 0, radius: 10, shape: ['T'] },
+        { id: 'C', name: 'C', mass: 0 },
+        { id: 'B', name: 'B', mass: 0, radius: 10, shape: ['BT'] },
+      ],
+      joints: [
+        { id: 'hA', name: 'A hinge', type: 'revolute', bodyA: GROUND, bodyB: 'A', point: 'O', axis: [0, 1, 0], motor: true },
+        { id: 'hC', name: 'C hinge', type: 'revolute', bodyA: GROUND, bodyB: 'C', point: 'H', axis: [0, 1, 0], motor: true },
+        { id: 'hB', name: 'B hinge', type: 'revolute', bodyA: 'C', bodyB: 'B', point: 'O', axis: [0, 1, 0], motor: true },
+      ],
+      loads: [{ id: 'f', name: 'Load', body: 'A', point: 'T', force: [0, 0, -10] }],
+      sweep: { driver: { kind: 'joint', id: 'hC' }, from: 0, to: 50, steps: 10 },
+      optimization: noGoal('motor:hC'),
+    };
+    const res = runSweep(model);
+    expect(res.steps.every((s) => s.ok)).toBe(true);
+    res.steps.forEach((step) => expect(step.values[CLEARANCE_KEY]).toBeCloseTo(-20, 8));
+    // the same pivot, on the other hand: B hinged on ground at the origin like A is on A's pin,
+    // and the two bars at right angles are compared from 60 mm out
+    model.joints[2] = { ...model.joints[2], bodyA: GROUND };
+    model.sweep = { driver: { kind: 'joint', id: 'hB' }, from: 0, to: 0, steps: 1 };
+    expect(runSweep(model).steps[0].values[CLEARANCE_KEY]).toBeCloseTo(60 * Math.SQRT2 - 20, 8);
+  });
+
+  test('an actuator on a bracket welded to an arm: no jump as its mount moves off the weld point', () => {
+    const at = (dz: number): Model => ({
+      name: 'bracket', gravity: [0, 0, 0],
+      points: [
+        { id: 'O', name: 'O', pos: [0, 0, 0] }, { id: 'T', name: 'T', pos: [400, 0, 0] }, { id: 'P', name: 'P', pos: [200, 0, 0] },
+        { id: 'M', name: 'M', pos: [200, 0, dz] }, { id: 'K', name: 'K', pos: [200, 0, 80] }, { id: 'G', name: 'G', pos: [100, 0, -250] },
+      ],
+      bodies: [
+        { id: GROUND, name: 'Ground', mass: 0 },
+        { id: 'arm', name: 'Arm', mass: 0, radius: 10, shape: ['T'] },
+        { id: 'br', name: 'Bracket', mass: 0, radius: 8, bars: [['P', 'K']] },
+      ],
+      joints: [
+        { id: 'h', name: 'Hinge', type: 'revolute', bodyA: GROUND, bodyB: 'arm', point: 'O', axis: [0, 1, 0] },
+        { id: 'w', name: 'Weld', type: 'fixed', bodyA: 'arm', bodyB: 'br', point: 'P', axis: [0, 0, 1] },
+      ],
+      links: [{ id: 'act', name: 'Actuator', kind: 'actuator', bodyA: GROUND, pointA: 'G', bodyB: 'br', pointB: 'M', radius: 10 }],
+      loads: [{ id: 'f', name: 'Load', body: 'arm', point: 'T', force: [0, 0, -10] }],
+      sweep: { driver: { kind: 'link', id: 'act' }, from: 0, to: 0, steps: 1 },
+      optimization: noGoal('link:act'),
+    });
+    const value = (dz: number) => runSweep(at(dz)).steps[0].values[CLEARANCE_KEY];
+    const onWeld = value(0);
+    // on the weld point: the actuator, cut 60 mm from its mount, against the arm cut 60 mm either side of it
+    const dir: Vec3 = [-100 / Math.hypot(100, 250), 0, -250 / Math.hypot(100, 250)];
+    const cutEnd: Vec3 = [200 + 60 * dir[0], 0, 60 * dir[2]];
+    expect(onWeld).toBeCloseTo(dist(cutEnd, [140, 0, 0]) - 20, 8);
+    // the mount is on the welded assembly wherever it sits on the bracket, so moving it a little changes little
+    for (const dz of [1e-5, 1e-4, 1e-3, 0.01, 1, 5]) expect(Math.abs(value(dz) - onWeld)).toBeLessThan(2 * dz + 1e-9);
+  });
+
+  test('the order in which joints and rods are listed does not change which parts share a pin', () => {
+    const model = excavatorPreset();
+    model.bodies = model.bodies.map((b) => (b.id === GROUND ? b : { ...b, radius: 40 }));
+    model.links = model.links.map((l) => ({ ...l, radius: 50 }));
+    const turned: Model = { ...model, joints: [...model.joints].reverse(), links: [...model.links].reverse(), points: [...model.points].reverse() };
+    const a = runSweep(model);
+    const b = runSweep(turned);
+    a.steps.forEach((step, k) => {
+      if (step.ok) expect(b.steps[k].values[CLEARANCE_KEY]).toBeCloseTo(step.values[CLEARANCE_KEY], 8);
+    });
+    expect(b.clearance.length).toBe(a.clearance.length);
+  });
+
+  test('a bar that is not a pair of points is refused, not crashed on', () => {
+    const model = armPreset();
+    const body = model.bodies.find((b) => b.id !== GROUND)!;
+    (body as { bars?: unknown }).bars = [5];
+    expect(validateModel(model).some((i) => i.level === 'error' && /bar/i.test(i.message))).toBe(true);
+    (body as { bars?: unknown }).bars = 'x';
+    expect(validateModel(model).some((i) => i.level === 'error' && /bar/i.test(i.message))).toBe(true);
+  });
 });

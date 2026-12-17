@@ -3,7 +3,7 @@
 // body's pose (world = p + R (x - origin)), so changing the step only rewrites a
 // few matrices plus the parts that span two bodies (links, fixed-direction loads).
 import * as THREE from 'three';
-import { GROUND, bodyPoints, outlinePoints, partBars, type DesignVar, type Model, type SweepResult, type Vec3 } from '../../core';
+import { GROUND, bodyPoints, gapOfPair, outlinePoints, partBars, type DesignVar, type Model, type SweepResult, type Vec3 } from '../../core';
 import { finite3, niceStep, skeleton } from './geometry';
 import type { Palette } from './theme';
 
@@ -29,6 +29,8 @@ export interface MechanismView {
   bounds: THREE.Sphere;
   diag: number;
   setStep(step: number): void;
+  /** Show the gap between these two checked items instead of the closest pair overall (null: the closest pair). */
+  setGapPair(pair: { a: string; b: string } | null): void;
   setHighlight(selected: string | null, hovered: string | null): void;
   dispose(): void;
 }
@@ -606,6 +608,7 @@ export function buildMechanism(input: BuildInput): MechanismView {
   // ---- closest pair of parts ----------------------------------------------------------
   // A thin line between the nearest points of the two closest parts, drawn over everything.
   let gap: MechanismView['gap'] = null;
+  let gapPair: { a: string; b: string } | null = null;
   if (result && result.clearance.length > 0) {
     const arr = new Float32Array(6);
     const lg = track(new THREE.BufferGeometry());
@@ -642,7 +645,7 @@ export function buildMechanism(input: BuildInput): MechanismView {
     root.add(line, dotA, dotB);
     const mid = new THREE.Vector3();
     updaters.push((step) => {
-      const c = result.steps[step]?.closest;
+      const c = (gapPair ? gapOfPair(model, result, step, gapPair.a, gapPair.b) : null) ?? result.steps[step]?.closest;
       const show = !!c && finite3(c.from) && finite3(c.to) && Number.isFinite(c.clearance);
       line.visible = dotA.visible = dotB.visible = show;
       if (!c || !show) {
@@ -889,6 +892,9 @@ export function buildMechanism(input: BuildInput): MechanismView {
     bounds,
     diag: d,
     setStep,
+    setGapPair(pair) {
+      gapPair = pair;
+    },
     setHighlight(sel, hov) {
       selected = sel;
       hovered = hov;
