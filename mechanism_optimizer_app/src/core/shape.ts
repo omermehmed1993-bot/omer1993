@@ -1,7 +1,7 @@
 // The simple shape of a part: bars through its points. The 3D view draws
 // these bars and the clearance check measures between them, so what is drawn
 // is what is checked.
-import type { Vec3 } from './types';
+import type { Model, Vec3 } from './types';
 
 export const finite3 = (p: readonly number[] | undefined): p is Vec3 =>
   !!p && p.length >= 3 && Number.isFinite(p[0]) && Number.isFinite(p[1]) && Number.isFinite(p[2]);
@@ -152,4 +152,27 @@ export function skeleton(input: Vec3[], tol: number): Skeleton {
   for (const [a, b] of tree) add(a, b);
   const face = h.length >= 3 && s[2] < 0.25 * s[1] ? h : null;
   return { pts, edges, face };
+}
+
+/**
+ * Ids of the points a part's bars run through, in a fixed order: its joints,
+ * the mounts of rods and actuators, its load points, any extra outline
+ * points and the ends of its own bars. The centre of mass is not one of them unless it is also a mount.
+ * The 3D view and the clearance check both use this list.
+ */
+export function outlinePoints(model: Model, bodyId: string): string[] {
+  const used = new Set<string>();
+  for (const j of model.joints) if (j.bodyA === bodyId || j.bodyB === bodyId) used.add(j.point);
+  for (const l of model.links) {
+    if (l.bodyA === bodyId) used.add(l.pointA);
+    if (l.bodyB === bodyId) used.add(l.pointB);
+  }
+  for (const l of model.loads) if (l.body === bodyId) used.add(l.point);
+  const body = model.bodies.find((b) => b.id === bodyId);
+  for (const id of body?.shape ?? []) used.add(id);
+  for (const [a, b] of body?.bars ?? []) {
+    used.add(a);
+    used.add(b);
+  }
+  return [...used];
 }

@@ -19,6 +19,8 @@ export interface LineChartProps {
   /** Travel stops of the plotted quantity: drawn when they fall near the data, left off otherwise. */
   stops?: { value: number; label: string }[];
   height?: number;
+  /** Which point to mark: the largest magnitude ('peak', default) or the lowest value ('lowest'). */
+  mark?: 'peak' | 'lowest';
 }
 
 const HEAD_H = 18;
@@ -110,7 +112,7 @@ function segments(vals: number[], px: (i: number) => number, py: (v: number) => 
 const pts = (s: { x: number; y: number }[]) => s.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
 
 export function LineChart(props: LineChartProps): JSX.Element {
-  const { x, xLabel, xUnit, series, compare, cursorIndex, onCursor, limit, stops = [], height = 220 } = props;
+  const { x, xLabel, xUnit, series, compare, cursorIndex, onCursor, limit, stops = [], height = 220, mark = 'peak' } = props;
   const wrapRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const [width, setWidth] = useState(320);
@@ -253,8 +255,10 @@ export function LineChart(props: LineChartProps): JSX.Element {
   let peakI = -1;
   let peakA = -1;
   mainVals.forEach((v, i) => {
-    if (Number.isFinite(v) && Math.abs(v) > peakA) {
-      peakA = Math.abs(v);
+    if (!Number.isFinite(v)) return;
+    const score = mark === 'lowest' ? -v : Math.abs(v);
+    if (peakI < 0 || score > peakA) {
+      peakA = score;
       peakI = i;
     }
   });
@@ -274,7 +278,7 @@ export function LineChart(props: LineChartProps): JSX.Element {
   if (peakI >= 0 && hasData) {
     const pxx = px(peakI);
     const pyy = py(mainVals[peakI]);
-    const text = `peak ${fmt(mainVals[peakI])} ${series.unit}`.trim();
+    const text = `${mark === 'lowest' ? 'lowest' : 'peak'} ${fmt(mainVals[peakI])} ${series.unit}`.trim();
     const tw = text.length * CH;
     type Cand = { tx: number; ty: number; anchor: 'middle' | 'start' | 'end' };
     const clampX = (v: number) => Math.min(Math.max(v, left + tw / 2 + 2), right - tw / 2 - 2);

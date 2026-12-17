@@ -167,9 +167,13 @@ export function validateModel(model: Model): Issue[] {
   }
   const badRadius = (r: number | undefined) => r !== undefined && !(Number.isFinite(r) && r >= 0);
   for (const b of model.bodies) {
+    if (b.id === GROUND && b.radius !== undefined && b.radius > 0) warn('Ground has a radius, but Ground is not checked for clearance. For a fixed obstacle, weld a part to Ground and give that part the radius.');
     if (badRadius(b.radius)) err(`Part "${b.name}" has a radius that is not a number of zero or more. Enter its bar radius in mm, or clear it.`);
     for (const id of b.shape ?? []) {
       if (!points.has(id)) err(`Part "${b.name}" has an outline point that does not exist. Remove it from the part's outline.`);
+    }
+    for (const [p, q] of b.bars ?? []) {
+      if (!points.has(p) || !points.has(q)) err(`Part "${b.name}" has a bar to a point that does not exist. Remove that bar.`);
     }
   }
   for (const l of model.links) {

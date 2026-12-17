@@ -4,6 +4,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { DesignVar, Model, SweepResult } from '../core';
 import { buildMechanism, type MechanismView } from './viewport/build';
 import { readPalette } from './viewport/theme';
+import { fmt } from './format';
 
 export interface ViewportProps {
   model: Model;
@@ -65,6 +66,7 @@ export function Viewport(props: ViewportProps): JSX.Element {
   const selLabelRef = useRef<HTMLDivElement>(null);
   const hovLabelRef = useRef<HTMLDivElement>(null);
   const axisLabelsRef = useRef<HTMLDivElement>(null);
+  const gapLabelRef = useRef<HTMLDivElement>(null);
   const ctxRef = useRef<Ctx | null>(null);
   const viewRef = useRef<MechanismView | null>(null);
   const selectedRef = useRef<string | null>(selectedPoint);
@@ -110,6 +112,21 @@ export function Viewport(props: ViewportProps): JSX.Element {
     const hov = hoveredRef.current;
     place(selLabelRef.current, sel);
     place(hovLabelRef.current, hov && hov !== sel ? hov : null);
+    // the gap between the two closest parts, next to the line drawn between them
+    const gapEl = gapLabelRef.current;
+    if (gapEl) {
+      const g = view?.gap;
+      if (g) v.copy(g.pos).project(ctx.camera);
+      if (!g || v.z > 1 || v.z < -1) gapEl.style.display = 'none';
+      else {
+        const over = g.clearance < 0;
+        gapEl.textContent = over ? `overlap ${fmt(-g.clearance)} mm` : `${fmt(g.clearance)} mm`;
+        gapEl.style.color = over ? 'var(--crit)' : 'var(--ink)';
+        gapEl.style.borderColor = over ? 'var(--crit)' : 'var(--line)';
+        gapEl.style.display = 'block';
+        gapEl.style.transform = `translate(${Math.round(((v.x + 1) / 2) * ctx.width + 10)}px, ${Math.round(((1 - v.y) / 2) * ctx.height + 6)}px)`;
+      }
+    }
     const host = axisLabelsRef.current;
     if (host && view) {
       const els = host.children;
@@ -404,6 +421,7 @@ export function Viewport(props: ViewportProps): JSX.Element {
             </div>
           ))}
         </div>
+        <div ref={gapLabelRef} className="gap-label" style={{ ...labelStyle, fontWeight: 600, opacity: 0.94 }} />
         <div ref={hovLabelRef} style={labelStyle} />
         <div ref={selLabelRef} style={{ ...labelStyle, borderColor: 'var(--accent)', fontWeight: 600 }} />
       </div>

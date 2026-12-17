@@ -32,9 +32,9 @@ Units are mm, N and kg. Z points up.
 | Item | Meaning |
 | --- | --- |
 | Point | a named 3D position in the pose the mechanism is drawn in |
-| Body | a rigid part; Ground is the fixed one. Mass and a centre-of-mass point are optional |
+| Body | a rigid part; Ground is the fixed one. Mass and a centre-of-mass point are optional, and so are a bar radius, outline points and its own bars for the clearance check |
 | Joint | hinge, ball, slider, slide-and-turn or rigid, between two bodies at a point. A hinge or slider can be a motor |
-| Rod | a fixed-length member that only pushes or pulls along its length |
+| Rod | a fixed-length member that only pushes or pulls along its length. An optional radius puts it in the clearance check |
 | Linear actuator | the same, but its length can change and its force is reported |
 | Load | a force on a body at a point. Body weight is added from mass and gravity |
 | Travel stop | optional: lowest and highest angle or travel of a hinge or slider (from the drawn pose), shortest and longest length of an actuator |
@@ -62,6 +62,11 @@ position.
 - **Travel stops**: positions where a joint or actuator is beyond its stop are
   marked and counted (the motion is not cut short there), and the optimizer
   accepts no design that passes one.
+- **Clearance between parts**: every part, rod and actuator that has a radius
+  is taken as round bars of that radius, and the smallest gap between every two
+  of them is found at every position (negative when they overlap). The pair,
+  the position and the two nearest points are reported and drawn, and the
+  smallest clearance can be a goal or a limit of the optimization.
 - **Repeated constraints**: the joints, rods and actuators whose forces are not
   unique are named and cannot be chosen as a goal or limit; where changing a
   hinge to a ball or slide-and-turn joint removes the repeat without changing
@@ -74,6 +79,7 @@ position.
 | `src/core/types.ts` | model and result types |
 | `src/core/solver.ts` | constraints, position solve, force balance, sweep |
 | `src/core/optimize.ts` | goal and limit evaluation, the optimizer, sensitivities |
+| `src/core/clearance.ts` | bars of each part, distance between bars, smallest clearance over the motion |
 | `src/core/presets.ts` | six example mechanisms |
 | `src/ui/` | React interface: model tables, 3D view, chart, panels |
 | `tests/core.test.ts` | solver tests |
@@ -81,6 +87,7 @@ position.
 | `tests/random.test.ts` | 120 generated mechanisms against the same laws |
 | `tests/regressions.test.ts` | one test per defect found in review |
 | `tests/step1.test.ts` | dead-centre starts, non-unique forces, travel stops |
+| `tests/clearance.test.ts` | clearance between parts against hand calculations |
 | `tests/models.ts`, `tests/invariants.ts` | test mechanisms and the independent checks |
 
 The core has no browser dependencies and can be used from a script:
@@ -150,6 +157,15 @@ leave motion and efforts unchanged), travel stops (counts and excess against a
 direct count, and the optimizer's result re-checked independently), and the
 defects an independent review found in this part.
 
+`tests/clearance.test.ts` checks the distance between two bars against a brute
+force search, then whole mechanisms against hand calculations: an arm swinging
+past a post, an arm folding onto itself (a closed form in the fold angle), a
+part with a bracket, a tube sliding in a tube, an actuator on a bracket, and
+the optimizer moving a point until a clearance limit is exactly met. It also
+holds one test for each defect an independent review found in this part (the
+result must not depend on the order of the points or on how the model is
+placed, and must not jump when a point moves a little).
+
 ### Conventions worth knowing
 
 - The range of motion is walked from the drawn position outwards in both
@@ -168,6 +184,19 @@ defects an independent review found in this part.
   quantity can then only go one way, positions on the other side are marked
   unreachable. If the loads cannot be held at the drawn position itself (an
   actuator in line with its hinge), no forces are given for it.
+- Shape for the clearance check. A part with a radius is, by default, one
+  round bar from the middle of its points to each of them (two points: one
+  bar; one point: a ball). That is a guess. If the part is given its own bars
+  between pairs of points, those replace the guess. A rod or actuator is one
+  bar between its ends. Ground is not checked; weld a part to Ground for a
+  fixed obstacle.
+- Parts that are joined touch at the joint by design. Whatever lies within
+  three times their two radii added together of a joint they share is left
+  out of their comparison: a ball around the point for a hinge, ball joint,
+  weld or rod end, and the whole line for a slide. Two bars on one pin are
+  therefore reported once they fold to within about 19 degrees of each other.
+  If two parts overlap in every position, the shapes are the likely cause, not
+  the motion, and the message says so.
 - Where the loads are not held (a part is free to move under load), no forces
   are given for that position; angles and lengths still are.
 - If the moving actuator forces another actuator to change length (they act on
@@ -180,9 +209,12 @@ defects an independent review found in this part.
 
 ## Known limits
 
-- Forces are static. There is no inertia, friction or contact.
-- Parts are known only by their points, mass and centre of mass. Nothing checks
-  whether two parts would collide.
+- Forces are static. There is no inertia or friction.
+- The clearance check sees round bars, not the real shape of a part. It finds
+  a link folding onto its neighbour or an actuator running into an arm; it
+  does not replace an interference check in CAD. Plates, housings and covers
+  have to be approximated by bars, and parts do not push each other away when
+  they touch (there is no contact force).
 - Travel stops apply to hinges, sliders and actuators; ball and slide-and-turn
   joints have none.
 - One quantity is moved through its range at a time.

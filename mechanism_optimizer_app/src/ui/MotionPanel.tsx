@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { suggestRelaxation, type Model, type SeriesInfo, type SweepResult, type TravelCheck } from '../core';
+import { CLEARANCE_KEY, PIVOT_TRIM, suggestRelaxation, type Model, type SeriesInfo, type SweepResult, type TravelCheck } from '../core';
 import { Num, Pick, type Option } from './fields';
 import { fmt } from './format';
 import { LineChart } from './LineChart';
@@ -28,6 +28,74 @@ export function seriesOptions(result: SweepResult): Option[] {
 /** Positions of the range at which a joint or actuator is beyond a travel stop. */
 export function positionsPastStops(result: SweepResult): number {
   return result.steps.filter((s) => s.past.length > 0).length;
+}
+
+/** Positions reached at which two checked parts overlap. */
+export function positionsOverlapping(result: SweepResult): number {
+  return result.steps.filter((s) => s.ok && s.values[CLEARANCE_KEY] < 0).length;
+}
+
+/** A clearance in words: "12.3 mm" or "overlap 4.1 mm". */
+export function gapText(clearance: number): string {
+  return clearance < 0 ? `overlap ${fmt(-clearance)} mm` : `${fmt(clearance)} mm`;
+}
+
+const CLEARANCE_ROWS = 6;
+
+/** The pairs of checked parts, closest first; a row click shows that position. */
+function ClearanceTable(props: { result: SweepResult; onStep: (i: number) => void }) {
+  const { result } = props;
+  const rows = result.clearance.slice(0, CLEARANCE_ROWS);
+  const more = result.clearance.length - rows.length;
+  return (
+    <section className="block">
+      <h2>Clearance between parts</h2>
+      <table className="values clearance">
+        <thead>
+          <tr>
+            <th>Parts</th>
+            <th className="n">Smallest gap</th>
+            <th className="n">At</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((p) => {
+            const over = p.min < 0;
+            const at = result.steps[p.step]?.s;
+            return (
+              <tr key={`${p.a}|${p.b}`} className={over ? 'is-overlap' : ''} onClick={() => props.onStep(p.step)} title="Show this position">
+                <td>
+                  {p.nameA} – {p.nameB}
+                  {over && (
+                    <span className="tag tag-crit">
+                      {' '}
+                      at {p.overlaps} position{p.overlaps === 1 ? '' : 's'}
+                    </span>
+                  )}
+                </td>
+                <td className="n gap">{gapText(p.min)}</td>
+                <td className="n at">
+                  {fmt(at ?? NaN)} {result.driverUnit}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      {more > 0 && (
+        <p className="hint">
+          and {more} more pair{more === 1 ? '' : 's'}
+        </p>
+      )}
+      <p className="hint">
+        Each part with a radius is checked as round bars of that radius: one from the middle of the part to each of its
+        points, or the bars you gave it under Bodies (the see-through shapes in the 3D view). A rod or actuator is one bar
+        between its ends. Parts that are joined touch at the joint by
+        design, so whatever lies within {PIVOT_TRIM} times their two radii added together of a joint they share is left
+        out: around the point for a hinge, ball joint, weld or rod end, and along the whole line for a slide.
+      </p>
+    </section>
+  );
 }
 
 /** A travel stop pair in words: "stops -10 to 30 deg", "upper stop 30 deg". */
@@ -91,6 +159,14 @@ function StatusChips({ result }: { result: SweepResult }) {
         : { tone: 'warn', text: `Past a travel stop at ${past} position${past === 1 ? '' : 's'}` },
     );
   }
+  if (result.clearance.length > 0) {
+    const over = positionsOverlapping(result);
+    chips.push(
+      over === 0
+        ? { tone: 'good', text: `Smallest clearance ${fmt(result.clearance[0].min)} mm` }
+        : { tone: 'crit', text: `Parts overlap at ${over} position${over === 1 ? '' : 's'}` },
+    );
+  }
   return (
     <ul className="chips" aria-label="Mechanism status">
       {chips.map((c) => (
@@ -134,6 +210,14 @@ export function MotionPanel(props: {
   const redundant = analysis?.redundant ?? 0;
   const relax = useMemo(() => (redundant > 0 ? suggestRelaxation(model) : null), [model, redundant]);
   const jointName = (id: string) => model.joints.find((j) => j.id === id)?.name ?? id;
+  // Parts in the clearance check are named 'body:<id>' or 'link:<id>'.
+  const partName = (key: string) => {
+    for (const p of result.clearance) {
+      if (p.a === key) return p.nameA;
+      if (p.b === key) return p.nameB;
+    }
+    return key;
+  };
 
   return (
     <div className="panel-body">
@@ -251,7 +335,8 @@ export function MotionPanel(props: {
             cursorIndex={Math.min(props.stepIndex, result.steps.length - 1)}
             onCursor={props.onStep}
             limit={limit ? { value: limit.limit, label: `limit ${fmt(limit.limit)}` } : null}
-            stops={stopLines}
+            stops={info.key === CLEARANCE_KEY ? [...stopLines, { value: 0, label: 'contact' }] : stopLines}
+            mark={info.key === CLEARANCE_KEY ? 'lowest' : 'peak'}
           />
           {notUnique.has(info.key) && <p className="hint">{NOT_UNIQUE_TIP} See the note above.</p>}
           {info.group === 'effort' || info.group === 'member' ? (
@@ -262,12 +347,20 @@ export function MotionPanel(props: {
         </section>
       )}
 
+      {result.clearance.length > 0 && <ClearanceTable result={result} onStep={props.onStep} />}
+
       {step && result.series.length > 0 && (
         <section className="block">
           <h2>
             At {fmt(step.s)} {result.driverUnit}
           </h2>
           {!step.ok && <p className="issue issue-error">The mechanism cannot reach this position.</p>}
+          {step.ok && step.closest && (
+            <p className="now">
+              Closest: {partName(step.closest.a)} – {partName(step.closest.b)},{' '}
+              <strong className={step.closest.clearance < 0 ? 'is-overlap' : ''}>{gapText(step.closest.clearance)}</strong>
+            </p>
+          )}
           <table className="values">
             <tbody>
               {(['effort', 'member', 'reaction', 'geometry'] as const).map((g) => {

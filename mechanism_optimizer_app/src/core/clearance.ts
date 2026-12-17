@@ -1,11 +1,12 @@
 // Clearance between parts. Every part that has a radius is a set of round bars
-// (capsules) along its skeleton; a rod or actuator with a radius is one bar
+// (capsules): the bars it was given, or else a spoke from the middle of its
+// outline points to each of them. A rod or actuator with a radius is one bar
 // between its ends. The clearance of two parts is the smallest gap between
 // their bars; a negative value means they overlap by at least that much.
 import { GROUND, type BodyPose, type ClearancePair, type ClosestPair, type Model, type SweepResult, type Vec3 } from './types';
 
 export type { ClearancePair, ClosestPair };
-import { skeleton } from './shape';
+import { outlinePoints } from './shape';
 
 export interface Nearest {
   d: number; // distance between the two closest points
@@ -70,21 +71,26 @@ interface Item {
   bars: Bar[];
 }
 
+/** A place where two parts are joined: a point they turn about or are fixed at, or a line they slide along. */
+interface Meeting {
+  at: End;
+  /** Set for a slide: a second point on the slide's line, carried by the same part. */
+  along?: End;
+}
+
 export interface ClearanceSetup {
   items: Item[];
-  /**
-   * Pairs of parts to check. `skip` holds the bar pairs that are never
-   * compared (the parts slide on or are welded to each other there); `trim`
-   * holds, for bar pairs that run into a shared pivot, the pivots around which
-   * both bars are cut back before they are compared.
-   */
-  pairs: { i: number; j: number; skip: Set<number>; trim: Map<number, End[]> }[];
+  /** Pairs of parts to check, each with the places where the two are joined. */
+  pairs: { i: number; j: number; meetings: Meeting[] }[];
 }
 
 /**
- * Parts joined at a pivot touch there by design. Bars that run into the same
- * pivot are compared only beyond this many times their combined radius from
- * it, which reports them once they fold to within about 19 degrees of each other.
+ * Parts that are joined touch at the joint by design. What lies within this
+ * many times their combined radius of a joint they share (of the point for a
+ * hinge, ball joint, weld or rod end; of the line for a slide) is left out of
+ * the comparison of those two parts. Everything else is compared. Two bars on
+ * one pivot are therefore reported once they fold to within about 19 degrees
+ * of each other.
  */
 export const PIVOT_TRIM = 3;
 
@@ -92,13 +98,39 @@ const radiusOf = (r: number | undefined): number => (typeof r === 'number' && Nu
 const gap = (p: Vec3, q: Vec3) => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
 
 /**
- * The bars of every part that has a radius, and which pairs of them are
- * compared. Parts that meet at a joint or a mount touch there by design. Where
- * they turn about it (hinge, ball joint, rod end), the bars that run into it
- * are compared only beyond PIVOT_TRIM combined radii from it. Where they
- * slide on or are welded to each other, those bars are not compared at all.
- * Every other pair of bars is compared in full.
+ * The bars of a part. If it was given its own bars, those and nothing else.
+ * Otherwise a spoke from the middle of its outline points to each of them; a
+ * part with two points is one bar, a part with one point a ball.
+ *
+ * Spokes, not a chosen skeleton or every connection: the result then does not
+ * depend on the order of the points or on how the model is placed, and does
+ * not jump when a point moves a little. They are a guess at the shape. Where
+ * the guess is wrong (two spokes of joined parts leaving a pin at a narrow
+ * angle, a spoke running through a neighbour) the part's own bars say what is
+ * really there.
  */
+export function partBars(model: Model, bodyId: string): [Vec3, Vec3][] {
+  const pos = new Map(model.points.map((p) => [p.id, p.pos]));
+  const ok = (p: Vec3 | undefined): p is Vec3 => !!p && p.every((v) => Number.isFinite(v));
+  const body = model.bodies.find((b) => b.id === bodyId);
+  const own: [Vec3, Vec3][] = [];
+  for (const [a, b] of body?.bars ?? []) {
+    const p = pos.get(a);
+    const q = pos.get(b);
+    if (ok(p) && ok(q)) own.push([p, q]);
+  }
+  if (own.length > 0) return own;
+  const ids = outlinePoints(model, bodyId);
+  if (ids.length === 0 && body?.com) ids.push(body.com);
+  const at = ids.map((id) => pos.get(id)).filter(ok);
+  if (at.length === 0) return [];
+  if (at.length === 1) return [[at[0], at[0]]];
+  if (at.length === 2) return [[at[0], at[1]]];
+  const mid: Vec3 = [0, 1, 2].map((a) => at.reduce((sum, p) => sum + p[a], 0) / at.length) as Vec3;
+  return at.map((p) => [mid, p] as [Vec3, Vec3]);
+}
+
+/** The bars of every part that has a radius, which pairs of parts are compared, and where each pair is joined. */
 export function clearanceSetup(model: Model): ClearanceSetup {
   const pos = new Map(model.points.map((p) => [p.id, p.pos]));
   const items: Item[] = [];
@@ -106,47 +138,45 @@ export function clearanceSetup(model: Model): ClearanceSetup {
   for (const p of model.points) for (const q of model.points) size = Math.max(size, gap(p.pos, q.pos));
   const tol = 1e-6 * Math.max(1, size);
 
-  // Pins: places where parts are joined, and which parts meet there. At a hinge, a ball joint or the
-  // end of a rod the parts turn about the pin; at a slide or a weld they stay in contact along it.
-  const pins: { at: Vec3; body: string; turns: boolean; parts: Set<string> }[] = [];
-  const pin = (at: Vec3 | undefined, body: string, turns: boolean, ...parts: string[]) => {
-    if (!at) return;
-    let found = pins.find((x) => x.turns === turns && gap(x.at, at) <= tol);
+  // Places where parts are joined, and which parts meet there. Joints and rod ends at one point
+  // are one place: an actuator mounted where a bracket is welded to an arm meets the arm too.
+  const pins: { at: Vec3; parts: Set<string>; meetings: Meeting[] }[] = [];
+  const pin = (at: Vec3 | undefined, meeting: Meeting | null, ...parts: string[]) => {
+    if (!at || !meeting) return;
+    let found = pins.find((x) => gap(x.at, at) <= tol);
     if (!found) {
-      found = { at, body, turns, parts: new Set() };
+      found = { at, parts: new Set(), meetings: [] };
       pins.push(found);
     }
     for (const id of parts) found.parts.add(id);
+    const known = found.meetings.some((m) => m.at.body === meeting.at.body && !m.along === !meeting.along && (!m.along || gap(m.along.pos, meeting.along!.pos) <= tol));
+    if (!known) found.meetings.push(meeting);
   };
   for (const j of model.joints) {
-    pin(pos.get(j.point), j.bodyB, j.type === 'revolute' || j.type === 'spherical', `body:${j.bodyA}`, `body:${j.bodyB}`);
+    const at = pos.get(j.point);
+    if (!at) continue;
+    const slides = j.type === 'prismatic' || j.type === 'cylindrical';
+    const n = Math.hypot(j.axis[0], j.axis[1], j.axis[2]);
+    const meeting: Meeting =
+      slides && n > 0
+        ? // the line is fixed in the first part; the second part's joint point stays on it
+          { at: { body: j.bodyA, pos: at }, along: { body: j.bodyA, pos: [at[0] + j.axis[0] / n, at[1] + j.axis[1] / n, at[2] + j.axis[2] / n] } }
+        : { at: { body: j.bodyB, pos: at } };
+    pin(at, meeting, `body:${j.bodyA}`, `body:${j.bodyB}`);
   }
   for (const l of model.links) {
-    pin(pos.get(l.pointA), l.bodyA, true, `link:${l.id}`, `body:${l.bodyA}`);
-    pin(pos.get(l.pointB), l.bodyB, true, `link:${l.id}`, `body:${l.bodyB}`);
+    const a = pos.get(l.pointA);
+    const b = pos.get(l.pointB);
+    pin(a, a ? { at: { body: l.bodyA, pos: a } } : null, `link:${l.id}`, `body:${l.bodyA}`);
+    pin(b, b ? { at: { body: l.bodyB, pos: b } } : null, `link:${l.id}`, `body:${l.bodyB}`);
   }
 
   for (const b of model.bodies) {
     const radius = radiusOf(b.radius);
-    if (radius === 0) continue;
-    // the same points the 3D view draws the part through: joints, mounts and load points
-    const used = new Set<string>();
-    for (const j of model.joints) if (j.bodyA === b.id || j.bodyB === b.id) used.add(j.point);
-    for (const l of model.links) {
-      if (l.bodyA === b.id) used.add(l.pointA);
-      if (l.bodyB === b.id) used.add(l.pointB);
-    }
-    for (const l of model.loads) if (l.body === b.id) used.add(l.point);
-    for (const id of b.shape ?? []) used.add(id);
-    if (used.size === 0 && b.com) used.add(b.com);
-    const at = [...used].map((id) => pos.get(id)).filter((p): p is Vec3 => !!p);
-    if (at.length === 0) continue;
-    const sk = skeleton(at, tol);
-    const bars: Bar[] =
-      sk.edges.length > 0
-        ? sk.edges.map(([i, k]) => ({ a: { body: b.id, pos: sk.pts[i] }, b: { body: b.id, pos: sk.pts[k] } }))
-        : [{ a: { body: b.id, pos: sk.pts[0] }, b: { body: b.id, pos: sk.pts[0] } }];
-    items.push({ id: `body:${b.id}`, name: b.name, radius, bars });
+    // Ground has no shape of its own: a fixed obstacle is a part welded to ground.
+    if (radius === 0 || b.id === GROUND) continue;
+    const bars = partBars(model, b.id).map(([p, q]) => ({ a: { body: b.id, pos: p }, b: { body: b.id, pos: q } }));
+    if (bars.length > 0) items.push({ id: `body:${b.id}`, name: b.name, radius, bars });
   }
   for (const l of model.links) {
     const radius = radiusOf(l.radius);
@@ -159,32 +189,14 @@ export function clearanceSetup(model: Model): ClearanceSetup {
   const pairs: ClearanceSetup['pairs'] = [];
   for (let i = 0; i < items.length; i++) {
     for (let j = i + 1; j < items.length; j++) {
-      const A = items[i];
-      const B = items[j];
-      const reach = A.radius + B.radius + tol;
-      const shared = pins.filter((x) => x.parts.has(A.id) && x.parts.has(B.id));
-      const skip = new Set<number>();
-      const trim = new Map<number, End[]>();
-      for (const x of shared) {
-        const near = (bar: Bar) => segmentDistance(bar.a.pos, bar.b.pos, x.at, x.at).d <= reach;
-        const nearA = A.bars.map(near);
-        const nearB = B.bars.map(near);
-        for (let u = 0; u < A.bars.length; u++) {
-          for (let v = 0; v < B.bars.length; v++) {
-            if (!nearA[u] || !nearB[v]) continue;
-            const key = u * B.bars.length + v;
-            if (!x.turns) skip.add(key);
-            else trim.set(key, [...(trim.get(key) ?? []), { body: x.body, pos: x.at }]);
-          }
-        }
-      }
-      if (skip.size < A.bars.length * B.bars.length) pairs.push({ i, j, skip, trim });
+      const meetings = pins.filter((x) => x.parts.has(items[i].id) && x.parts.has(items[j].id)).flatMap((x) => x.meetings);
+      pairs.push({ i, j, meetings });
     }
   }
   return { items, pairs };
 }
 
-/** World position of a bar end for the given body poses. */
+/** World position of a drawn-position point carried by a part, for the given body poses. */
 function place(end: End, bodyIds: string[], origins: Vec3[], poses: BodyPose[]): Vec3 {
   if (end.body === GROUND) return end.pos;
   const i = bodyIds.indexOf(end.body);
@@ -198,28 +210,42 @@ function place(end: End, bodyIds: string[], origins: Vec3[], poses: BodyPose[]):
 
 type Seg = [Vec3, Vec3];
 
-/** What is left of the segments after removing everything closer than `r` to the point x. */
-function cutAround(segs: Seg[], x: Vec3, r: number): Seg[] {
+/**
+ * What is left of the segments after removing everything closer than `r` to
+ * the point x, or, when a unit direction is given, to the line through x in
+ * that direction.
+ */
+function cutAround(segs: Seg[], x: Vec3, r: number, line?: Vec3): Seg[] {
   const out: Seg[] = [];
   for (const [p, q] of segs) {
-    const d: Vec3 = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
-    const w: Vec3 = [p[0] - x[0], p[1] - x[1], p[2] - x[2]];
+    let d: Vec3 = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+    let w: Vec3 = [p[0] - x[0], p[1] - x[1], p[2] - x[2]];
+    const full = d;
+    if (line) {
+      // only what is square to the line counts
+      const dl = d[0] * line[0] + d[1] * line[1] + d[2] * line[2];
+      const wl = w[0] * line[0] + w[1] * line[1] + w[2] * line[2];
+      d = [d[0] - dl * line[0], d[1] - dl * line[1], d[2] - dl * line[2]];
+      w = [w[0] - wl * line[0], w[1] - wl * line[1], w[2] - wl * line[2]];
+    }
     const a = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
     const b = d[0] * w[0] + d[1] * w[1] + d[2] * w[2];
     const c = w[0] * w[0] + w[1] * w[1] + w[2] * w[2] - r * r;
-    if (a <= 1e-18) {
+    const whole = full[0] * full[0] + full[1] * full[1] + full[2] * full[2];
+    if (a <= 1e-18 * Math.max(1, whole)) {
+      // a single point, or a bar that runs along the line: all of it is as far away as its start
       if (c >= 0) out.push([p, q]);
       continue;
     }
     const disc = b * b - a * c;
     if (disc <= 0) {
-      out.push([p, q]); // the line of the bar stays clear of the ball
+      out.push([p, q]); // stays clear all the way
       continue;
     }
     const root = Math.sqrt(disc);
     const t1 = (-b - root) / a;
     const t2 = (-b + root) / a;
-    const at = (t: number): Vec3 => [p[0] + t * d[0], p[1] + t * d[1], p[2] + t * d[2]];
+    const at = (t: number): Vec3 => [p[0] + t * full[0], p[1] + t * full[1], p[2] + t * full[2]];
     if (t1 > 0) out.push([p, at(Math.min(t1, 1))]);
     if (t2 < 1) out.push([at(Math.max(t2, 0)), q]);
   }
@@ -228,9 +254,9 @@ function cutAround(segs: Seg[], x: Vec3, r: number): Seg[] {
 
 /**
  * Clearance of every checked pair at one position. `out[k]` receives the
- * clearance of setup.pairs[k] (Infinity when nothing of the two is left to
- * compare); the return value is the closest pair overall, or null when
- * nothing is checked.
+ * clearance of setup.pairs[k], or Infinity when nothing of the two is left to
+ * compare outside the joints they share. The return value is the closest
+ * pair overall, or null when nothing can be compared.
  */
 export function clearanceAt(
   setup: ClearanceSetup,
@@ -244,33 +270,27 @@ export function clearanceAt(
   setup.pairs.forEach((pair, k) => {
     const A = setup.items[pair.i];
     const B = setup.items[pair.j];
-    const wa = world[pair.i];
-    const wb = world[pair.j];
+    let sa = world[pair.i];
+    let sb = world[pair.j];
     const cut = PIVOT_TRIM * (A.radius + B.radius);
+    for (const m of pair.meetings) {
+      const x = place(m.at, bodyIds, origins, poses);
+      let line: Vec3 | undefined;
+      if (m.along) {
+        const y = place(m.along, bodyIds, origins, poses);
+        line = [y[0] - x[0], y[1] - x[1], y[2] - x[2]];
+      }
+      sa = cutAround(sa, x, cut, line);
+      sb = cutAround(sb, x, cut, line);
+    }
     let least = Infinity;
     let hit: Nearest | null = null;
-    for (let u = 0; u < wa.length; u++) {
-      for (let v = 0; v < wb.length; v++) {
-        const key = u * wb.length + v;
-        if (pair.skip.has(key)) continue;
-        const pivots = pair.trim.get(key);
-        let sa: Seg[] = [wa[u]];
-        let sb: Seg[] = [wb[v]];
-        if (pivots) {
-          for (const pivot of pivots) {
-            const x = place(pivot, bodyIds, origins, poses);
-            sa = cutAround(sa, x, cut);
-            sb = cutAround(sb, x, cut);
-          }
-        }
-        for (const a of sa) {
-          for (const b of sb) {
-            const near = segmentDistance(a[0], a[1], b[0], b[1]);
-            if (near.d < least) {
-              least = near.d;
-              hit = near;
-            }
-          }
+    for (const a of sa) {
+      for (const b of sb) {
+        const near = segmentDistance(a[0], a[1], b[0], b[1]);
+        if (near.d < least) {
+          least = near.d;
+          hit = near;
         }
       }
     }
@@ -294,7 +314,7 @@ export function clearanceAt(
 /** Key of the series that holds the smallest clearance between any two checked parts. */
 export const CLEARANCE_KEY = 'clearance:min';
 
-const fmt = (v: number) => (Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(2));
+const fmt = (v: number) => String(Number(Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(2)));
 
 /**
  * Adds the clearance check to a finished sweep: the smallest clearance at
@@ -306,7 +326,16 @@ export function addClearance(model: Model, res: SweepResult): void {
   res.clearance = [];
   if (res.steps.length === 0) return;
   const setup = clearanceSetup(model);
-  if (setup.pairs.length === 0) return;
+  if (setup.pairs.length === 0) {
+    const opt = model.optimization;
+    if (opt.objective.metric === CLEARANCE_KEY || opt.constraints.some((con) => con.metric === CLEARANCE_KEY)) {
+      res.issues.push({
+        level: 'warning',
+        message: 'The optimization uses the smallest clearance between parts, but fewer than two parts have a radius, so there is nothing to measure. Give the parts concerned a bar radius.',
+      });
+    }
+    return;
+  }
   const out = new Float64Array(setup.pairs.length);
   const pairs: ClearancePair[] = setup.pairs.map((pair) => ({
     a: setup.items[pair.i].id,
@@ -318,6 +347,7 @@ export function addClearance(model: Model, res: SweepResult): void {
     overlaps: 0,
   }));
   let reached = 0;
+  let blank = 0;
   res.steps.forEach((step, k) => {
     if (!step.ok) {
       step.values[CLEARANCE_KEY] = NaN;
@@ -327,7 +357,9 @@ export function addClearance(model: Model, res: SweepResult): void {
     reached++;
     const closest = clearanceAt(setup, res.bodyIds, res.origins, step.poses, out);
     step.closest = closest;
-    step.values[CLEARANCE_KEY] = closest ? closest.clearance : NaN;
+    // Nothing to compare here: no limit on the clearance at this position (summaries skip it).
+    step.values[CLEARANCE_KEY] = closest ? closest.clearance : Infinity;
+    if (!closest) blank++;
     pairs.forEach((pair, i) => {
       if (out[i] < pair.min) {
         pair.min = out[i];
@@ -337,6 +369,24 @@ export function addClearance(model: Model, res: SweepResult): void {
     });
   });
   if (reached === 0) return;
+  if (blank === reached) {
+    // nothing was compared anywhere: say so instead of showing an empty quantity
+    for (const step of res.steps) {
+      delete step.values[CLEARANCE_KEY];
+      delete step.closest;
+    }
+    res.issues.push({
+      level: 'warning',
+      message: `Clearance is not checked: of the parts with a radius, nothing lies further than ${PIVOT_TRIM} times their combined radius from the joints they share. Use smaller radii, or add outline points to the parts.`,
+    });
+    return;
+  }
+  if (blank > 0) {
+    res.issues.push({
+      level: 'warning',
+      message: `At ${blank} of ${reached} positions nothing of the parts lies outside the joints they share, so there is no clearance figure there.`,
+    });
+  }
   res.series.push({ key: CLEARANCE_KEY, label: 'Smallest clearance between parts', unit: 'mm', group: 'geometry' });
   res.clearance = pairs.filter((p) => p.step >= 0).sort((p, q) => p.min - q.min);
   const hits = res.clearance.filter((p) => p.overlaps > 0);
@@ -346,7 +396,10 @@ export function addClearance(model: Model, res: SweepResult): void {
       level: 'warning',
       message:
         `"${p.nameA}" and "${p.nameB}" run into each other at ${p.overlaps} of ${reached} positions, ` +
-        `deepest by ${fmt(-p.min)} mm at ${fmt(at)} ${res.driverUnit}.`,
+        `deepest by ${fmt(-p.min)} mm at ${fmt(at)} ${res.driverUnit}.` +
+        (p.overlaps === reached && reached > 1
+          ? ' They overlap in every position, which points to the simple shapes rather than the motion: check the two radii, or give a part its own bars under Bodies.'
+          : ''),
     });
   }
   if (hits.length > 6) res.issues.push({ level: 'warning', message: `${hits.length - 6} more pairs of parts run into each other.` });

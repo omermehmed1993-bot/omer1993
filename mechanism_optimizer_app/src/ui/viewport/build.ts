@@ -3,7 +3,7 @@
 // body's pose (world = p + R (x - origin)), so changing the step only rewrites a
 // few matrices plus the parts that span two bodies (links, fixed-direction loads).
 import * as THREE from 'three';
-import { GROUND, bodyPoints, type DesignVar, type Model, type SweepResult, type Vec3 } from '../../core';
+import { GROUND, bodyPoints, outlinePoints, partBars, type DesignVar, type Model, type SweepResult, type Vec3 } from '../../core';
 import { finite3, niceStep, skeleton } from './geometry';
 import type { Palette } from './theme';
 
@@ -23,6 +23,8 @@ export interface MechanismView {
   root: THREE.Group;
   points: PickPoint[];
   axisLabels: AxisLabel[];
+  /** The gap between the two nearest checked parts at the shown position, or null. Updated by setStep. */
+  gap: { pos: THREE.Vector3; clearance: number } | null;
   /** Bounding sphere of every point over the whole sweep. */
   bounds: THREE.Sphere;
   diag: number;
@@ -64,6 +66,9 @@ function poseMatrix(res: SweepResult | null, step: number, i: number, out: THREE
   return true;
 }
 
+/** A clearance radius that is in use: a positive number, else 0 (not checked). */
+const radiusOf = (r: number | undefined): number => (typeof r === 'number' && Number.isFinite(r) && r > 0 ? r : 0);
+
 const hasSteps = (r: SweepResult | null): r is SweepResult => !!r && Array.isArray(r.steps) && r.steps.length > 0;
 
 /** Which body a point is drawn with: the first moving owner, else ground, else none. */
@@ -74,6 +79,13 @@ function displayBodies(model: Model): { owner: Map<string, string | null>; owned
     for (const pid of owned.get(b.id) ?? []) {
       const cur = owner.get(pid);
       if (cur === undefined || (cur === GROUND && b.id !== GROUND)) owner.set(pid, b.id);
+    }
+  }
+  // An outline point moves with its part, like the part's other points.
+  for (const b of model.bodies) {
+    for (const pid of b.shape ?? []) {
+      const cur = owner.get(pid);
+      if (cur === undefined || cur === null || (cur === GROUND && b.id !== GROUND)) owner.set(pid, b.id);
     }
   }
   return { owner, owned };
@@ -226,6 +238,26 @@ export function buildMechanism(input: BuildInput): MechanismView {
     return m as THREE.LineBasicMaterial;
   };
 
+  /** See-through material for bars drawn at their clearance radius. */
+  const sheath = (color: string): THREE.Material => {
+    const key = `h|${color}`;
+    let m = matCache.get(key);
+    if (!m) {
+      m = track(
+        new THREE.MeshStandardMaterial({
+          color: new THREE.Color(color),
+          roughness: 0.7,
+          metalness: 0,
+          transparent: true,
+          opacity: 0.32,
+          depthWrite: false,
+        }),
+      );
+      matCache.set(key, m);
+    }
+    return m;
+  };
+
   const barR = 0.008 * d;
   const pointR = 0.0135 * d;
 
@@ -302,23 +334,43 @@ export function buildMechanism(input: BuildInput): MechanismView {
     const color = colorOf(b.id);
     const ids = owned.get(b.id) ?? [];
     // the COM is drawn as a marker, so it does not shape the skeleton unless it is also a mount
-    const used = new Set<string>();
-    for (const j of model.joints) if (j.bodyA === b.id || j.bodyB === b.id) used.add(j.point);
-    for (const l of model.links) {
-      if (l.bodyA === b.id) used.add(l.pointA);
-      if (l.bodyB === b.id) used.add(l.pointB);
-    }
-    for (const l of model.loads) if (l.body === b.id) used.add(l.point);
-    const skelIds = ids.filter((id) => id !== b.com || used.has(id));
+    const skelIds = outlinePoints(model, b.id);
     const sk = skeleton(
       skelIds.map((id) => posOf.get(id)).filter((p): p is Vec3 => !!p),
       d * 1e-6,
     );
     const pts = sk.pts.map(v3);
+    // A part checked for clearance is drawn with bars of its true radius: thinner than usual when the
+    // radius is small, and as a see-through sleeve over the usual bar when it is larger, so joints stay visible.
+    const r = radiusOf(b.radius);
     for (const [i, j] of sk.edges) {
       const bar = mesh(geo.cyl, solid(color));
-      placeBar(bar, pts[i], pts[j], barR);
+      placeBar(bar, pts[i], pts[j], r > 0 ? Math.min(barR, r) : barR);
       g.add(bar);
+    }
+    if (r > 0) {
+      // What the clearance check measures: the part's own bars, or else a round bar from its middle to each of its points.
+      const checked = partBars(model, b.id);
+      const drawn = new Set(sk.edges.map(([i, j]) => [pts[i], pts[j]].map((p) => `${p.x},${p.y},${p.z}`).sort().join('|')));
+      for (const [p, q] of checked) {
+        const a = v3(p);
+        const c = v3(q);
+        const key = [a, c].map((x) => `${x.x},${x.y},${x.z}`).sort().join('|');
+        if (a.distanceTo(c) > 0 && (r > barR || !drawn.has(key))) {
+          // a see-through sleeve at the true radius
+          const bar = mesh(geo.cyl, sheath(color));
+          placeBar(bar, a, c, r);
+          g.add(bar);
+        }
+      }
+      if (r > barR) {
+        for (const p of pts) {
+          const cap = mesh(geo.sphere, sheath(color));
+          cap.scale.setScalar(r);
+          cap.position.copy(p);
+          g.add(cap);
+        }
+      }
     }
     if (sk.face) {
       const verts: number[] = [];
@@ -459,6 +511,29 @@ export function buildMechanism(input: BuildInput): MechanismView {
     const pa = posOf.get(l.pointA);
     const pb = posOf.get(l.pointB);
     if (!pa || !pb) continue;
+    // A member checked for clearance: what is drawn fits inside its true radius, and a see-through
+    // sleeve shows that radius when it is larger than the usual drawing.
+    const r = radiusOf(l.radius);
+    const fit = (usual: number) => (r > 0 ? Math.min(usual, r) : usual);
+    if (r > (l.kind === 'actuator' ? barR * 1.85 : barR * 0.55)) {
+      // one round bar between the two ends, at the radius the clearance check uses
+      const color = l.kind === 'actuator' ? palette.accent : palette.muted;
+      const bar = mesh(geo.cyl, sheath(color));
+      const capA = mesh(geo.sphere, sheath(color));
+      const capB = mesh(geo.sphere, sheath(color));
+      capA.scale.setScalar(r);
+      capB.scale.setScalar(r);
+      root.add(bar, capA, capB);
+      const a = new THREE.Vector3();
+      const b = new THREE.Vector3();
+      updaters.push(() => {
+        frames.world(l.bodyA, pa, a);
+        frames.world(l.bodyB, pb, b);
+        placeBar(bar, a, b, r);
+        capA.position.copy(a);
+        capB.position.copy(b);
+      });
+    }
     if (l.kind === 'actuator') {
       const L0 = Math.hypot(pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]);
       const barrelLen = 0.55 * L0;
@@ -480,20 +555,20 @@ export function buildMechanism(input: BuildInput): MechanismView {
         const dir = tmpB.subVectors(b, a).multiplyScalar(1 / L);
         const bl = Math.min(barrelLen, L);
         e.copy(a).addScaledVector(dir, bl);
-        placeBar(barrel, a, e, barR * 1.55);
+        placeBar(barrel, a, e, fit(barR * 1.55));
         // the rod always starts inside the barrel, so it visibly slides out as the length grows
         e.copy(a).addScaledVector(dir, Math.min(bl * 0.7, L));
-        placeBar(rod, e, b, barR * 0.7);
+        placeBar(rod, e, b, fit(barR * 0.7) * (r > 0 && r < barR * 1.55 ? 0.6 : 1));
         const c0 = tmpA.copy(a).addScaledVector(dir, Math.max(0, bl - 0.025 * d));
         e.copy(a).addScaledVector(dir, bl);
-        placeBar(collar, c0, e, barR * 1.85);
+        placeBar(collar, c0, e, fit(barR * 1.85));
       });
     } else {
       const rod = mesh(geo.cyl, solid(palette.muted));
       root.add(rod);
       const a = new THREE.Vector3();
       const b = new THREE.Vector3();
-      updaters.push(() => placeBar(rod, frames.world(l.bodyA, pa, a), frames.world(l.bodyB, pb, b), barR * 0.55));
+      updaters.push(() => placeBar(rod, frames.world(l.bodyA, pa, a), frames.world(l.bodyB, pb, b), fit(barR * 0.55)));
     }
   }
 
@@ -525,6 +600,64 @@ export function buildMechanism(input: BuildInput): MechanismView {
         const body = bodyG ? l.body : GROUND;
         updaters.push(() => frames.world(body, p, arrow.position));
       }
+    });
+  }
+
+  // ---- closest pair of parts ----------------------------------------------------------
+  // A thin line between the nearest points of the two closest parts, drawn over everything.
+  let gap: MechanismView['gap'] = null;
+  if (result && result.clearance.length > 0) {
+    const arr = new Float32Array(6);
+    const lg = track(new THREE.BufferGeometry());
+    const attr = new THREE.BufferAttribute(arr, 3);
+    attr.setUsage(THREE.DynamicDrawUsage);
+    lg.setAttribute('position', attr);
+    const over = (color: string) => {
+      const key = `o|${color}`;
+      let m = matCache.get(key);
+      if (!m) {
+        m = track(new THREE.MeshBasicMaterial({ color: new THREE.Color(color), depthTest: false, transparent: true }));
+        matCache.set(key, m);
+      }
+      return m;
+    };
+    const lineOf = (color: string) => {
+      const key = `ol|${color}`;
+      let m = matCache.get(key);
+      if (!m) {
+        m = track(new THREE.LineBasicMaterial({ color: new THREE.Color(color), depthTest: false, transparent: true }));
+        matCache.set(key, m);
+      }
+      return m as THREE.LineBasicMaterial;
+    };
+    const line = new THREE.Line(lg, lineOf(palette.ink));
+    line.frustumCulled = false;
+    line.renderOrder = 8;
+    const dotA = mesh(geo.sphere, over(palette.ink));
+    const dotB = mesh(geo.sphere, over(palette.ink));
+    for (const dot of [dotA, dotB]) {
+      dot.scale.setScalar(pointR * 0.42);
+      dot.renderOrder = 9;
+    }
+    root.add(line, dotA, dotB);
+    const mid = new THREE.Vector3();
+    updaters.push((step) => {
+      const c = result.steps[step]?.closest;
+      const show = !!c && finite3(c.from) && finite3(c.to) && Number.isFinite(c.clearance);
+      line.visible = dotA.visible = dotB.visible = show;
+      if (!c || !show) {
+        gap = null;
+        return;
+      }
+      const color = c.clearance < 0 ? palette.crit : palette.ink;
+      line.material = lineOf(color);
+      dotA.material = dotB.material = over(color);
+      arr.set([c.from[0], c.from[1], c.from[2], c.to[0], c.to[1], c.to[2]]);
+      attr.needsUpdate = true;
+      dotA.position.set(c.from[0], c.from[1], c.from[2]);
+      dotB.position.set(c.to[0], c.to[1], c.to[2]);
+      mid.set((c.from[0] + c.to[0]) / 2, (c.from[1] + c.to[1]) / 2, (c.from[2] + c.to[2]) / 2);
+      gap = { pos: mid, clearance: c.clearance };
     });
   }
 
@@ -677,7 +810,11 @@ export function buildMechanism(input: BuildInput): MechanismView {
       const ids = cOwned.owned.get(b.id) ?? [];
       const ps = ids.map((id) => cpos.get(id)).filter((p): p is Vec3 => !!p);
       if (b.id !== GROUND) {
-        const sk = skeleton(ps, d * 1e-6);
+        // the same outline as the live drawing: without the centre of mass, with the extra outline points
+        const sk = skeleton(
+          outlinePoints(cm, b.id).map((id) => cpos.get(id)).filter((p): p is Vec3 => !!p),
+          d * 1e-6,
+        );
         const verts: number[] = [];
         for (const [i, j] of sk.edges) verts.push(...sk.pts[i], ...sk.pts[j]);
         if (verts.length) {
@@ -746,6 +883,9 @@ export function buildMechanism(input: BuildInput): MechanismView {
     root,
     points,
     axisLabels,
+    get gap() {
+      return gap;
+    },
     bounds,
     diag: d,
     setStep,

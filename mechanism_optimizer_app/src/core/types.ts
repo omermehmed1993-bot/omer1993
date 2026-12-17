@@ -21,6 +21,17 @@ export interface Body {
   radius?: number;
   /** Ids of further points on the part that give it its outline (besides joints, mounts and load points). */
   shape?: string[];
+  /**
+   * The part's own bars for the clearance check, each between two point ids. When given they replace the
+   * default (a bar from the middle of the part to each of its points).
+   */
+  bars?: [string, string][];
+  /**
+   * Moments of inertia about the centre of mass, kg·m², about the world X, Y
+   * and Z directions in the drawn position. Absent: estimated from the part's
+   * bars. Used only when the motion has a duration.
+   */
+  inertia?: Vec3;
 }
 
 export type JointType = 'revolute' | 'spherical' | 'prismatic' | 'cylindrical' | 'fixed';
@@ -110,7 +121,14 @@ export interface Model {
   loads: Load[];
   gravity: Vec3;
   sweep: Sweep;
+  /** How fast the range of motion is run through. Absent: slowly (static forces only). */
+  motion?: Motion;
   optimization: OptConfig;
+}
+
+export interface Motion {
+  time: number; // seconds for the move from the start to the end of the range
+  profile: 'constant' | 'smooth'; // constant speed, or starting and ending at rest
 }
 
 export interface Issue {

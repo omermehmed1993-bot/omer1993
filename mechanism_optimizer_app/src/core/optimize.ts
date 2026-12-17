@@ -7,7 +7,8 @@ import type { Aggregate, Model, SweepResult } from './types';
 
 /** One number summarising a series over the positions that were reached. */
 export function aggregate(res: SweepResult, key: string, agg: Aggregate): number {
-  const v = res.steps.filter((s) => s.ok).map((s) => s.values[key]);
+  // +Infinity marks a position where the quantity sets no limit (a clearance with nothing to compare).
+  const v = res.steps.filter((s) => s.ok && s.values[key] !== Infinity).map((s) => s.values[key]);
   if (v.length === 0 || v.some((x) => !Number.isFinite(x))) return NaN;
   const max = Math.max(...v);
   const min = Math.min(...v);
@@ -152,7 +153,15 @@ export interface OptProgress {
   initial: Evaluation;
   best: Evaluation;
   history: number[]; // best objective so far, one entry per improvement step
+  /** Where each local search ended, in the order they were run. */
+  ends: LocalEnd[];
   done: boolean;
+}
+
+export interface LocalEnd {
+  design: Evaluation;
+  /** The search closed in on this design (false: it ran out of its share of evaluations first). */
+  converged: boolean;
 }
 
 const better = (a: Evaluation, b: Evaluation): boolean => {
@@ -192,7 +201,8 @@ export function* optimize(model: Model, seed = 1): Generator<OptProgress, OptPro
   let evaluations = 1;
   let best = inside ? initial : evaluate(x0);
   const history: number[] = [best.objective];
-  const progress = (done: boolean): OptProgress => ({ evaluations, budget, initial, best, history, done });
+  const ends: LocalEnd[] = [];
+  const progress = (done: boolean): OptProgress => ({ evaluations, budget, initial, best, history, ends, done });
 
   const run = (x: number[]): Evaluation => {
     const e = evaluate(x);
@@ -249,15 +259,18 @@ export function* optimize(model: Model, seed = 1): Generator<OptProgress, OptPro
       yield progress(false);
     }
     let used = dim + 1;
-    while (used < nLocal) {
-      simplex.sort((a, b) => a.cost - b.cost);
-      // Stop when the simplex has collapsed.
+    const spread = () => {
       let size = 0;
       for (let i = 0; i < dim; i++) {
         if (span[i] === 0) continue;
         for (const v of simplex) size = Math.max(size, Math.abs(v.x[i] - simplex[0].x[i]) / span[i]);
       }
-      if (size < 1e-5) break;
+      return size;
+    };
+    while (used < nLocal) {
+      simplex.sort((a, b) => a.cost - b.cost);
+      // Stop when the simplex has collapsed.
+      if (spread() < 1e-5) break;
       const worst = simplex[dim];
       const centroid = vars.map((_, i) => {
         let c = 0;
@@ -290,6 +303,8 @@ export function* optimize(model: Model, seed = 1): Generator<OptProgress, OptPro
         }
       }
     }
+    simplex.sort((a, b) => a.cost - b.cost);
+    ends.push({ design: simplex[0], converged: spread() < 1e-3 });
   }
 
   // Prefer round coordinates (0.01 mm, then 0.001 mm) when they are as good.

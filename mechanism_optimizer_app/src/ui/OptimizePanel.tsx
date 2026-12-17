@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AGGREGATE_LABEL,
+  CLEARANCE_KEY,
   aggregate,
   applyDesign,
   limitMet,
@@ -28,6 +29,16 @@ const AGG_OPTIONS: Option[] = (Object.keys(AGGREGATE_LABEL) as Aggregate[]).map(
   value: a,
   label: AGGREGATE_LABEL[a],
 }));
+
+/**
+ * A new limit on this quantity. The clearance between parts is kept at or above zero (no overlap);
+ * any other quantity starts as its present range, at most.
+ */
+function newLimit(result: SweepResult, key: string): OptConfig['constraints'][number] {
+  if (key === CLEARANCE_KEY) return { metric: key, aggregate: 'min', op: '>=', limit: 0 };
+  const now = aggregate(result, key, 'range');
+  return { metric: key, aggregate: 'range', op: '<=', limit: Number.isFinite(now) ? Math.ceil(now) : 0 };
+}
 
 export function OptimizePanel(props: {
   model: Model;
@@ -108,6 +119,9 @@ export function OptimizePanel(props: {
   const goalNotUnique = notUnique.has(opt.objective.metric);
   const limitsNotUnique = opt.constraints.filter((c) => notUnique.has(c.metric)).length;
   const ambiguous = (goalNotUnique ? 1 : 0) + limitsNotUnique;
+  // A limit on a quantity the model no longer has can never be met: it stops the run until it is changed or removed.
+  const known = new Set(result.series.map((x) => x.key));
+  const limitsMissing = result.ok ? opt.constraints.filter((c) => !known.has(c.metric)).length : 0;
   const hasStops = result.travel.length > 0;
   const usedVars = opt.variables.filter((_, i) => !rowProblems[i]);
 
@@ -143,7 +157,7 @@ export function OptimizePanel(props: {
 
   const objectiveNow = aggregate(result, opt.objective.metric, opt.objective.aggregate);
   const metricKnown = result.series.some((s) => s.key === opt.objective.metric);
-  const canRun = result.ok && usedVars.length > 0 && blocking === 0 && ambiguous === 0 && Number.isFinite(objectiveNow);
+  const canRun = result.ok && usedVars.length > 0 && blocking === 0 && ambiguous === 0 && limitsMissing === 0 && Number.isFinite(objectiveNow);
   const whyNot = !result.ok
     ? 'Fix the problems listed under Motion first: the mechanism has to reach its whole range with the loads held.'
     : opt.variables.length === 0
@@ -155,8 +169,10 @@ export function OptimizePanel(props: {
           : ambiguous > 0
             ? `Choose another quantity for the ${goalNotUnique && limitsNotUnique > 0 ? 'goal and the limits' : goalNotUnique ? 'goal' : limitsNotUnique === 1 ? 'limit' : 'limits'} marked above: ${ambiguous === 1 ? 'its value is' : 'their values are'} not unique in this model.`
             : !Number.isFinite(objectiveNow)
-            ? 'Choose a quantity to improve.'
-            : '';
+              ? 'Choose a quantity to improve.'
+              : limitsMissing > 0
+                ? `Choose a quantity for the limit${limitsMissing === 1 ? '' : 's'} marked above, or remove ${limitsMissing === 1 ? 'it' : 'them'}.`
+                : '';
   const reached = result.steps.filter((st) => st.ok).length;
 
   // A finished run, or one stopped by the user: both show the best design found.
@@ -255,12 +271,23 @@ export function OptimizePanel(props: {
             label="Quantity to improve"
             value={opt.objective.metric}
             options={metrics}
-            onChange={(v) => setOpt((o) => ({ ...o, objective: { ...o.objective, metric: v } }))}
+            onChange={(v) =>
+              setOpt((o) => ({
+                ...o,
+                // The useful goal for the clearance between parts: make its lowest value as large as possible.
+                objective: v === CLEARANCE_KEY && o.objective.metric !== v ? { metric: v, aggregate: 'min', goal: 'max' } : { ...o.objective, metric: v },
+              }))
+            }
           />
         </div>
         {!opt.objective.metric || (!metricKnown && result.series.length > 0) ? (
           <p className="now now-missing">
-            Choose a quantity to improve.{opt.objective.metric ? ' The one chosen before is no longer in the model.' : ''}
+            Choose a quantity to improve.
+            {opt.objective.metric === CLEARANCE_KEY
+              ? ' There is no clearance to measure: give at least two parts a bar radius under Bodies.'
+              : opt.objective.metric
+                ? ' The one chosen before is no longer in the model.'
+                : ''}
           </p>
         ) : goalNotUnique ? (
           <p className="row-problem" role="status">
@@ -371,7 +398,13 @@ export function OptimizePanel(props: {
               <li key={i} className="row row-wrap">
                 <Pick label="Summary" value={c.aggregate} options={AGG_OPTIONS} onChange={(v) => set({ aggregate: v as Aggregate })} />
                 <span className="field-label">of</span>
-                <Pick label="Quantity" className="grow" value={c.metric} options={metrics} onChange={(metric) => set({ metric })} />
+                <Pick
+                  label="Quantity"
+                  className="grow"
+                  value={c.metric}
+                  options={metrics}
+                  onChange={(metric) => (metric === CLEARANCE_KEY && c.metric !== metric ? set(newLimit(result, metric)) : set({ metric }))}
+                />
                 <Pick
                   label="At most or at least"
                   value={c.op}
@@ -382,9 +415,11 @@ export function OptimizePanel(props: {
                   onChange={(v) => set({ op: v as '<=' | '>=' })}
                 />
                 <Num label="Limit value" hint value={c.limit} step={0.1} onChange={(limit) => set({ limit })} />
-                <span className={`chip ${notUnique.has(c.metric) ? '' : met ? 'chip-good' : 'chip-crit'}`}>
-                  now {withUnit(now, unitFor(c.metric, c.aggregate))}
-                </span>
+                {known.has(c.metric) && (
+                  <span className={`chip ${notUnique.has(c.metric) ? '' : met ? 'chip-good' : 'chip-crit'}`}>
+                    now {withUnit(now, unitFor(c.metric, c.aggregate))}
+                  </span>
+                )}
                 <RemoveButton
                   label="Remove this limit"
                   onClick={() => setOpt((o) => ({ ...o, constraints: o.constraints.filter((_, k) => k !== i) }))}
@@ -392,6 +427,13 @@ export function OptimizePanel(props: {
                 {notUnique.has(c.metric) && (
                   <p className="row-problem" role="status">
                     {NOT_UNIQUE_HERE}
+                  </p>
+                )}
+                {result.ok && !known.has(c.metric) && (
+                  <p className="row-problem" role="status">
+                    {c.metric === CLEARANCE_KEY
+                      ? 'There is no clearance to measure: fewer than two parts have a radius, or nothing of them lies outside the joints they share. Give the parts a bar radius under Bodies, or remove this limit.'
+                      : 'Choose a quantity. The one chosen before is no longer in the model.'}
                   </p>
                 )}
               </li>
@@ -405,8 +447,7 @@ export function OptimizePanel(props: {
           onClick={() =>
             setOpt((o) => {
               const s = result.series.find((x) => x.group === 'geometry') ?? result.series[0];
-              const now = aggregate(result, s.key, 'range');
-              return { ...o, constraints: [...o.constraints, { metric: s.key, aggregate: 'range', op: '<=', limit: Number.isFinite(now) ? Math.ceil(now) : 0 }] };
+              return { ...o, constraints: [...o.constraints, newLimit(result, s.key)] };
             })
           }
         >

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { GROUND, type Joint, type JointType, type Link, type Model, type Vec3 } from '../core';
+import { GROUND, outlinePoints, type Body, type Joint, type JointType, type Link, type Model, type Vec3 } from '../core';
 import { Check, Num, OptionalNum, Pick, RemoveButton, Text, type Option } from './fields';
 import { fmt, uid } from './format';
 
@@ -47,10 +47,33 @@ function forgetMember(m: Model, prefixes: string[], id: string, driverKind: 'joi
   return { ...m, sweep, optimization: { ...o, objective, constraints } };
 }
 
+/** A part or member with this clearance radius; an empty field drops the key (not checked). */
+function withRadius<T extends Body | Link>(x: T, radius: number | undefined): T {
+  const { radius: _old, ...rest } = x;
+  return (radius === undefined ? rest : { ...rest, radius }) as T;
+}
+
+/** A part with this list of extra outline points; an empty list drops the key. */
+function withShape(b: Body, shape: string[]): Body {
+  const { shape: _old, ...rest } = b;
+  return shape.length > 0 ? { ...rest, shape } : rest;
+}
+
+/** A part with this list of its own bars; an empty list drops the key. */
+function withBars(b: Body, bars: [string, string][]): Body {
+  const { bars: _old, ...rest } = b;
+  return bars.length > 0 ? { ...rest, bars } : rest;
+}
+
 function removePoint(m: Model, id: string): Model {
   return {
     ...m,
     points: m.points.filter((q) => q.id !== id),
+    // A deleted point leaves every part's outline.
+    bodies: m.bodies.map((b) => {
+      const shaped = b.shape?.includes(id) ? withShape(b, b.shape.filter((x) => x !== id)) : b;
+      return shaped.bars?.some((bar) => bar.includes(id)) ? withBars(shaped, shaped.bars.filter((bar) => !bar.includes(id))) : shaped;
+    }),
     optimization: { ...m.optimization, variables: m.optimization.variables.filter((v) => v.point !== id) },
   };
 }
@@ -166,6 +189,110 @@ function ActuatorLengths(props: { link: Link; drawn: number; onChange: (min: num
           The shortest length is above the longest. Swap them.
         </p>
       )}
+    </div>
+  );
+}
+
+/** Extra points that give a part its outline: removable chips and a list of points to add. */
+function OutlinePoints(props: { model: Model; body: Body; onChange: (shape: string[]) => void }) {
+  const { model, body } = props;
+  const extra = body.shape ?? [];
+  const used = new Set(outlinePoints(model, body.id));
+  const addable = model.points.filter((p) => !used.has(p.id));
+  const nameOf = (id: string) => {
+    const p = model.points.find((q) => q.id === id);
+    return p ? p.name || '(unnamed)' : '(deleted point)';
+  };
+  return (
+    <div className="field-row outline">
+      <span className="field-label">Outline points</span>
+      {extra.length > 0 && (
+        <ul className="point-chips" aria-label={`${body.name} outline points`}>
+          {extra.map((id) => (
+            <li key={id} className={model.points.some((p) => p.id === id) ? 'point-chip' : 'point-chip is-missing'}>
+              <span>{nameOf(id)}</span>
+              <RemoveButton label={`Remove ${nameOf(id)} from the outline of ${body.name}`} onClick={() => props.onChange(extra.filter((x) => x !== id))} />
+            </li>
+          ))}
+        </ul>
+      )}
+      <select
+        className="pick"
+        aria-label={`Add a point to the outline of ${body.name}`}
+        title={`Add a point to the outline of ${body.name}`}
+        value=""
+        disabled={addable.length === 0}
+        onChange={(e) => {
+          const id = e.target.value;
+          if (id && !extra.includes(id)) props.onChange([...extra, id]);
+        }}
+      >
+        <option value="">{addable.length === 0 ? 'No more points' : 'Add point…'}</option>
+        {addable.map((p) => (
+          <option key={p.id} value={p.id}>
+            {p.name || '(unnamed)'}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+}
+
+/** A part's own bars for the clearance check: removable chips and two lists to add one. */
+function OwnBars(props: { model: Model; body: Body; onChange: (bars: [string, string][]) => void }) {
+  const { model, body } = props;
+  const bars = body.bars ?? [];
+  const [from, setFrom] = useState('');
+  const nameOf = (id: string) => {
+    const p = model.points.find((q) => q.id === id);
+    return p ? p.name || '(unnamed)' : '(deleted point)';
+  };
+  const has = (a: string, b: string) => bars.some(([p, q]) => (p === a && q === b) || (p === b && q === a));
+  const start = model.points.some((p) => p.id === from) ? from : '';
+  return (
+    <div className="field-row outline">
+      <span className="field-label">Own bars</span>
+      {bars.length > 0 && (
+        <ul className="point-chips" aria-label={`${body.name} own bars`}>
+          {bars.map(([a, b], k) => (
+            <li key={`${a}|${b}`} className={model.points.some((p) => p.id === a) && model.points.some((p) => p.id === b) ? 'point-chip' : 'point-chip is-missing'}>
+              <span>
+                {nameOf(a)} to {nameOf(b)}
+              </span>
+              <RemoveButton label={`Remove the bar from ${nameOf(a)} to ${nameOf(b)} of ${body.name}`} onClick={() => props.onChange(bars.filter((_, i) => i !== k))} />
+            </li>
+          ))}
+        </ul>
+      )}
+      <select className="pick" aria-label={`First end of a new bar of ${body.name}`} title="First end of a new bar" value={start} onChange={(e) => setFrom(e.target.value)}>
+        <option value="">From point…</option>
+        {model.points.map((p) => (
+          <option key={p.id} value={p.id}>
+            {p.name || '(unnamed)'}
+          </option>
+        ))}
+      </select>
+      <select
+        className="pick"
+        aria-label={`Second end of a new bar of ${body.name}`}
+        title="Second end of a new bar"
+        value=""
+        disabled={!start}
+        onChange={(e) => {
+          const to = e.target.value;
+          if (start && to && to !== start && !has(start, to)) props.onChange([...bars, [start, to]]);
+          setFrom('');
+        }}
+      >
+        <option value="">to point…</option>
+        {model.points
+          .filter((p) => p.id !== start && !has(start, p.id))
+          .map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name || '(unnamed)'}
+            </option>
+          ))}
+      </select>
     </div>
   );
 }
@@ -299,79 +426,61 @@ export function ModelEditor(props: {
         {tab === 'bodies' && (
           <>
             <p className="hint">
-              Rigid parts. Ground is the fixed part. A body's shape is taken from the points its joints, rods and loads
-              use.
+              Rigid parts. Ground is the fixed part. A part is drawn through the points its joints, rods and loads use;
+              outline points add to its shape. Give a part a bar radius to check it for clearance with other parts (leave
+              it empty to skip it): it is then taken as round bars from its middle to each of its points. If that is not
+              its shape, give it its own bars between any two points; they replace the default.
             </p>
-            <table className="grid grid-bodies">
-              <colgroup>
-                <col />
-                <col className="col-num" />
-                <col />
-                <col className="col-icon" />
-              </colgroup>
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th className="n">Mass, kg</th>
-                  <th>Centre of mass</th>
-                  <th />
-                </tr>
-              </thead>
-              <tbody>
-                {model.bodies.map((b) =>
-                  b.id === GROUND ? (
-                    <tr key={b.id}>
-                      <td className="fixed-cell">Ground</td>
-                      <td className="fixed-cell" colSpan={3}>
-                        Fixed
-                      </td>
-                    </tr>
-                  ) : (
-                    <tr key={b.id}>
-                      <td>
-                        <Text
-                          label="Body name"
-                          value={b.name}
-                          onChange={(name) =>
-                            update((m) => ({ ...m, bodies: m.bodies.map((q) => (q.id === b.id ? { ...q, name } : q)) }))
-                          }
-                        />
-                      </td>
-                      <td className="n">
-                        <Num
-                          label={`${b.name} mass (kg)`}
-                          value={b.mass}
-                          min={0}
-                          step={0.1}
-                          onChange={(mass) =>
-                            update((m) => ({ ...m, bodies: m.bodies.map((q) => (q.id === b.id ? { ...q, mass } : q)) }))
-                          }
-                        />
-                      </td>
-                      <td>
-                        <Pick
-                          label={`${b.name} centre of mass`}
-                          value={b.com ?? '~'}
-                          options={[{ value: '~', label: 'Middle of its points' }, ...pointOptions]}
-                          onChange={(v) =>
-                            update((m) => ({
-                              ...m,
-                              bodies: m.bodies.map((q) => (q.id === b.id ? { ...q, com: v === '~' ? undefined : v } : q)),
-                            }))
-                          }
-                        />
-                      </td>
-                      <td>
-                        <RemoveButton
-                          label={`Delete body ${b.name}`}
-                          onClick={() => update((m) => ({ ...m, bodies: m.bodies.filter((q) => q.id !== b.id) }))}
-                        />
-                      </td>
-                    </tr>
-                  ),
-                )}
-              </tbody>
-            </table>
+            <ul className="cards">
+              {model.bodies.map((b) => {
+                const edit = (fn: (q: Body) => Body) => update((m) => ({ ...m, bodies: m.bodies.map((q) => (q.id === b.id ? fn(q) : q)) }));
+                return b.id === GROUND ? (
+                  <li key={b.id} className="card">
+                    <div className="card-head">
+                      <span className="card-title">Ground</span>
+                      <span className="field-label">Fixed</span>
+                    </div>
+                    <p className="hint">Ground is not checked for clearance. Weld a part to Ground for a fixed obstacle.</p>
+                  </li>
+                ) : (
+                  <li key={b.id} className="card">
+                    <div className="card-head">
+                      <Text label="Body name" className="grow" value={b.name} onChange={(name) => edit((q) => ({ ...q, name }))} />
+                      <RemoveButton
+                        label={`Delete body ${b.name}`}
+                        onClick={() => update((m) => ({ ...m, bodies: m.bodies.filter((q) => q.id !== b.id) }))}
+                      />
+                    </div>
+                    <div className="field-row">
+                      <span className="field-label">Mass</span>
+                      <Num label={`${b.name} mass (kg)`} value={b.mass} min={0} step={0.1} hint onChange={(mass) => edit((q) => ({ ...q, mass }))} />
+                      <span className="field-label">kg, centre of mass</span>
+                      <Pick
+                        label={`${b.name} centre of mass`}
+                        className="grow"
+                        value={b.com ?? '~'}
+                        options={[{ value: '~', label: 'Middle of its points' }, ...pointOptions]}
+                        onChange={(v) => edit((q) => ({ ...q, com: v === '~' ? undefined : v }))}
+                      />
+                    </div>
+                    <div className="field-row">
+                      <span className="field-label">Bar radius</span>
+                      <OptionalNum
+                        label={`${b.name} bar radius for the clearance check (mm)`}
+                        placeholder="none"
+                        min={0}
+                        hint
+                        value={b.radius}
+                        onChange={(r) => edit((q) => withRadius(q, r))}
+                      />
+                      <span className="field-label">mm{b.radius !== undefined && b.radius > 0 ? '' : ', not checked'}</span>
+                    </div>
+                    <OutlinePoints model={model} body={b} onChange={(shape) => edit((q) => withShape(q, shape))} />
+                    <OwnBars model={model} body={b} onChange={(bars) => edit((q) => withBars(q, bars))} />
+                  </li>
+                );
+              })}
+            </ul>
             <button
               type="button"
               className="add"
@@ -494,7 +603,8 @@ export function ModelEditor(props: {
           <>
             <p className="hint">
               Members that only push or pull along their length. A rod keeps its length; an actuator changes length and
-              its force is reported. Leave the shortest or longest length of an actuator empty for no limit.
+              its force is reported. Leave the shortest or longest length of an actuator empty for no limit. Give a radius to
+              check it for clearance with other parts.
             </p>
             <ul className="cards">
               {model.links.map((l) => {
@@ -555,6 +665,18 @@ export function ModelEditor(props: {
                           props.onSelectPoint(pointB);
                         }}
                       />
+                    </div>
+                    <div className="field-row">
+                      <span className="field-label">Radius</span>
+                      <OptionalNum
+                        label={`${l.name} radius for the clearance check (mm)`}
+                        placeholder="none"
+                        min={0}
+                        hint
+                        value={l.radius}
+                        onChange={(r) => update((m) => ({ ...m, links: m.links.map((q) => (q.id === l.id ? withRadius(q, r) : q)) }))}
+                      />
+                      <span className="field-label">mm{l.radius !== undefined && l.radius > 0 ? '' : ', not checked'}</span>
                     </div>
                     {l.kind === 'actuator' && (
                       <ActuatorLengths

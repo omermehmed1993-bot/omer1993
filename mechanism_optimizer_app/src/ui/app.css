@@ -683,3 +683,58 @@ select {
 .stops-note {
   margin: 4px 0 0;
 }
+
+/* bodies: the Ground card title, outline points */
+.card-title {
+  flex: 1;
+  font-weight: 500;
+  padding: 0 2px;
+}
+.point-chips {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: contents;
+}
+.point-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 26px;
+  padding: 0 0 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel);
+  white-space: nowrap;
+  max-width: 100%;
+}
+.point-chip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.point-chip .icon-button {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+}
+.point-chip.is-missing {
+  border-color: var(--crit);
+  color: var(--crit);
+}
+
+/* clearance between parts */
+.values.clearance th.n,
+.values.clearance td.n {
+  white-space: nowrap;
+}
+.values tr.is-overlap td.gap,
+.now .is-overlap,
+.tag-crit {
+  color: var(--crit);
+}
+.values tr.is-overlap td.gap {
+  font-weight: 600;
+}
+.values.clearance th.n {
+  text-align: right;
+}
