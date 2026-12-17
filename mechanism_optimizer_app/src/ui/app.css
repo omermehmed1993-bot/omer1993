@@ -240,6 +240,41 @@ select {
   padding-right: 4px;
   text-overflow: ellipsis;
 }
+.num.is-invalid {
+  border-color: var(--crit);
+  box-shadow: 0 0 0 1px var(--crit);
+}
+.num-hint {
+  flex-basis: 100%;
+  order: 99;
+  color: var(--crit);
+  font-size: 12px;
+}
+.row-problem {
+  margin: 0;
+  color: var(--crit);
+  font-size: 12px;
+}
+.row-problem.is-note {
+  color: var(--warn);
+}
+.now-missing {
+  color: var(--crit);
+}
+.now .qualifier {
+  color: var(--muted);
+}
+.view-fit {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  height: 26px;
+  padding: 0 10px;
+  opacity: 0.92;
+}
+.button-undo {
+  color: var(--accent);
+}
 .pick.is-missing {
   border-color: var(--crit);
 }
@@ -364,8 +399,18 @@ select {
 .grid td {
   padding: 2px 2px;
 }
+/* Headers and inputs share one column template: fixed number and icon columns, the name takes the rest. */
+.grid {
+  table-layout: fixed;
+}
+.grid col.col-num {
+  width: 72px;
+}
+.grid col.col-icon {
+  width: 30px;
+}
 .grid .num {
-  width: 66px;
+  width: 100%;
   padding: 0 5px;
 }
 .grid tr.is-selected td {
@@ -376,7 +421,9 @@ select {
   font-variant-numeric: tabular-nums;
 }
 .grid th.n {
-  padding-right: 10px;
+  text-align: right;
+  /* over the digits: cell padding + input border + input padding */
+  padding-right: 8px;
 }
 .fixed-cell {
   padding: 6px 8px !important;

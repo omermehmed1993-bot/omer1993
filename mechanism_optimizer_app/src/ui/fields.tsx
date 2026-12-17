@@ -1,8 +1,33 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 
 const show = (v: number): string => (Number.isFinite(v) ? String(Math.round(v * 1000) / 1000) : '');
 
-/** Number input that tolerates half-typed values ("-", "1.") and reports only real numbers. */
+/** Reads typed text as a number. A single comma is taken as a decimal mark (3,5 is 3.5). */
+export function parseNumber(text: string): number {
+  const t = text.trim();
+  if (t === '') return NaN;
+  const commas = (t.match(/,/g) ?? []).length;
+  if (commas > 1 || (commas === 1 && t.includes('.'))) return NaN;
+  if (!/^[+-]?(\d+([.,]\d*)?|[.,]\d+)(e[+-]?\d+)?$/i.test(t)) return NaN;
+  return Number(t.replace(',', '.'));
+}
+
+/** What is wrong with a value for a field with these limits, or '' if it is fine. */
+export function rangeProblem(n: number, min?: number, max?: number, integer?: boolean): string {
+  if (!Number.isFinite(n)) return 'Enter a number';
+  if (integer && !Number.isInteger(n)) return 'Must be a whole number';
+  if (min !== undefined && max !== undefined && (n < min || n > max)) return `Between ${show(min)} and ${show(max)}`;
+  if (min !== undefined && n < min) return `Must be ${show(min)} or more`;
+  if (max !== undefined && n > max) return `Must be ${show(max)} or less`;
+  return '';
+}
+
+/**
+ * Number input that tolerates half-typed values ("-", "1.") and reports only valid numbers.
+ * A value it cannot accept marks the field in red while typing; on leaving the field the
+ * last valid value comes back and the reason stays readable for a few seconds: in a line
+ * under the field when `hint` is set, otherwise as the field's tooltip.
+ */
 export function Num(props: {
   value: number;
   onChange: (v: number) => void;
@@ -10,47 +35,83 @@ export function Num(props: {
   id?: string;
   step?: number;
   min?: number;
+  max?: number;
+  integer?: boolean;
+  hint?: boolean;
   className?: string;
 }) {
   const [text, setText] = useState(show(props.value));
+  const [problem, setProblem] = useState('');
+  const [after, setAfter] = useState('');
   const focused = useRef(false);
+  const timer = useRef<number | null>(null);
+  const hintId = useId();
   useEffect(() => {
     if (!focused.current) setText(show(props.value));
   }, [props.value]);
+  useEffect(
+    () => () => {
+      if (timer.current !== null) window.clearTimeout(timer.current);
+    },
+    [],
+  );
+  const message = problem || after;
+  const check = (n: number) => rangeProblem(n, props.min, props.max, props.integer);
   return (
-    <input
-      id={props.id}
-      className={`num ${props.className ?? ''}`}
-      type="text"
-      inputMode="decimal"
-      aria-label={props.label}
-      title={props.label}
-      value={text}
-      onFocus={(e) => {
-        focused.current = true;
-        e.currentTarget.select();
-      }}
-      onBlur={() => {
-        focused.current = false;
-        setText(show(props.value));
-      }}
-      onChange={(e) => {
-        const t = e.target.value.replace(',', '.');
-        setText(t);
-        const n = Number(t);
-        if (t.trim() !== '' && Number.isFinite(n) && (props.min === undefined || n >= props.min)) props.onChange(n);
-      }}
-      onKeyDown={(e) => {
-        if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
-        e.preventDefault();
-        const step = (props.step ?? 1) * (e.shiftKey ? 10 : 1);
-        const next = Math.round((props.value + (e.key === 'ArrowUp' ? step : -step)) * 1000) / 1000;
-        if (props.min === undefined || next >= props.min) {
-          props.onChange(next);
-          setText(show(next));
-        }
-      }}
-    />
+    <>
+      <input
+        id={props.id}
+        className={`num ${props.className ?? ''} ${message ? 'is-invalid' : ''}`}
+        type="text"
+        inputMode="decimal"
+        aria-label={props.label}
+        aria-invalid={message ? true : undefined}
+        aria-describedby={message && props.hint ? hintId : undefined}
+        title={message ? `${props.label}: ${message}` : props.label}
+        value={text}
+        onFocus={(e) => {
+          focused.current = true;
+          setAfter('');
+          e.currentTarget.select();
+        }}
+        onBlur={() => {
+          focused.current = false;
+          setText(show(props.value));
+          if (problem) {
+            setAfter(`${problem}; kept ${show(props.value)}`);
+            setProblem('');
+            if (timer.current !== null) window.clearTimeout(timer.current);
+            timer.current = window.setTimeout(() => setAfter(''), 5000);
+          }
+        }}
+        onChange={(e) => {
+          const t = e.target.value;
+          setText(t);
+          const n = parseNumber(t);
+          // Half-typed text ("", "-", ".", "1e") is not an error yet; it is simply not applied.
+          const halfTyped = !Number.isFinite(n) && /^[+-]?[.,]?$|e[+-]?$/i.test(t.trim());
+          const why = halfTyped ? '' : check(n);
+          setProblem(why);
+          if (!halfTyped && !why) props.onChange(n);
+        }}
+        onKeyDown={(e) => {
+          if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+          e.preventDefault();
+          const step = (props.step ?? 1) * (e.shiftKey ? 10 : 1);
+          const next = Math.round((props.value + (e.key === 'ArrowUp' ? step : -step)) * 1000) / 1000;
+          if (!check(next)) {
+            props.onChange(next);
+            setText(show(next));
+            setProblem('');
+          }
+        }}
+      />
+      {props.hint && message && (
+        <span id={hintId} className="num-hint" role="status">
+          {message}
+        </span>
+      )}
+    </>
   );
 }
 
@@ -124,7 +185,18 @@ export function Check(props: { checked: boolean; onChange: (v: boolean) => void;
 
 export function RemoveButton(props: { label: string; onClick: () => void }) {
   return (
-    <button type="button" className="icon-button" aria-label={props.label} title={props.label} onClick={props.onClick}>
+    <button
+      type="button"
+      className="icon-button"
+      aria-label={props.label}
+      title={props.label}
+      // Keep the click and focus to this button: the row around it selects on click and focus.
+      onFocus={(e) => e.stopPropagation()}
+      onClick={(e) => {
+        e.stopPropagation();
+        props.onClick();
+      }}
+    >
       <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
         <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" fill="none" />
       </svg>

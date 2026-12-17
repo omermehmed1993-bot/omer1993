@@ -151,7 +151,10 @@ export function workError(model: Model, res: SweepResult): number {
     worst = Math.max(worst, Math.abs(load + act));
     scale = Math.max(scale, Math.abs(load), Math.abs(act));
   }
-  return scale > 0 ? worst / scale : 0;
+  // A driver that moves nothing loaded does no work at all; the leftover is then rounding noise
+  // and is judged against the work the loads would do over a thousandth of the model size.
+  const floor = 1e-3 * momentScale(model);
+  return worst / Math.max(scale, floor);
 }
 
 /**
@@ -174,6 +177,9 @@ export function seriesDifference(
   }
   // moments that are zero by symmetry are judged against force times mechanism size
   size.set('N·m', Math.max(size.get('N·m') ?? 0, momentFloor));
+  // angles and travels that stay at zero (a held joint) are judged against one degree or millimetre
+  size.set('deg', Math.max(size.get('deg') ?? 0, 1));
+  size.set('mm', Math.max(size.get('mm') ?? 0, 1));
   let worst = 0;
   for (const key of keys) {
     const scale = size.get(unit.get(key) ?? '') ?? 1;

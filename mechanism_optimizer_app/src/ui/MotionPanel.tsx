@@ -28,6 +28,14 @@ export function driverOptions(model: Model): Option[] {
   return out;
 }
 
+/** The unit of the chosen driver, from the model itself (so it stays when the sweep fails). */
+export function driverUnitOf(model: Model): string {
+  const d = model.sweep.driver;
+  if (d.kind === 'link') return model.links.some((l) => l.id === d.id) ? 'mm' : '';
+  const j = model.joints.find((q) => q.id === d.id);
+  return j?.type === 'revolute' ? 'deg' : j?.type === 'prismatic' ? 'mm' : '';
+}
+
 function StatusChips({ result }: { result: SweepResult }) {
   const a = result.analysis;
   if (!a) return null;
@@ -44,7 +52,9 @@ function StatusChips({ result }: { result: SweepResult }) {
         ? { tone: 'good', text: 'Whole range reached' }
         : { tone: 'crit', text: `${reached} of ${result.steps.length} positions reached` },
     );
-    chips.push(held ? { tone: 'good', text: 'Loads held' } : { tone: 'warn', text: 'A part is free under load' });
+    // Whether the loads are held is only known for positions that were reached.
+    if (reached === 0) chips.push({ tone: 'plain', text: 'Loads not computed' });
+    else chips.push(held ? { tone: 'good', text: 'Loads held' } : { tone: 'warn', text: 'A part is free under load' });
   }
   if (a.redundant > 0) chips.push({ tone: 'warn', text: `${a.redundant} repeated constraint${a.redundant === 1 ? '' : 's'}` });
   return (
@@ -100,15 +110,18 @@ export function MotionPanel(props: {
         </div>
         <div className="field-row">
           <span className="field-label">from</span>
-          <Num label="Range start" value={model.sweep.from} onChange={(from) => update((m) => ({ ...m, sweep: { ...m.sweep, from } }))} />
+          <Num label="Range start" hint value={model.sweep.from} onChange={(from) => update((m) => ({ ...m, sweep: { ...m.sweep, from } }))} />
           <span className="field-label">to</span>
-          <Num label="Range end" value={model.sweep.to} onChange={(to) => update((m) => ({ ...m, sweep: { ...m.sweep, to } }))} />
-          <span className="field-label">{result.driverUnit || ''} in</span>
+          <Num label="Range end" hint value={model.sweep.to} onChange={(to) => update((m) => ({ ...m, sweep: { ...m.sweep, to } }))} />
+          <span className="field-label">{driverUnitOf(model) || result.driverUnit} in</span>
           <Num
             label="Number of steps"
             value={model.sweep.steps}
             min={1}
-            onChange={(steps) => update((m) => ({ ...m, sweep: { ...m.sweep, steps: Math.min(720, Math.max(1, Math.round(steps))) } }))}
+            max={720}
+            integer
+            hint
+            onChange={(steps) => update((m) => ({ ...m, sweep: { ...m.sweep, steps } }))}
           />
           <span className="field-label">steps</span>
         </div>

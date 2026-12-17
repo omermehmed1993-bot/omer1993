@@ -141,6 +141,9 @@ export interface Analysis {
   dofLocked: number; // freedoms left with every actuator and motor held
   redundant: number; // joint and rod constraints that repeat what others already enforce
   followers: string[]; // ids of actuators and motors that move with the driver instead of holding position
+  alternatives: string[]; // held actuators and motors that could have been let go in place of a follower
+  shared: string[]; // actuators and motors whose position the held ones already decide (their load share is not unique)
+  idle: string[]; // actuators and motors the joints alone hold fixed (their force is not determined)
   free: number; // freedoms that neither the driver nor a held actuator controls during the motion
   repeatedActuators: number; // actuators and motors that act on a motion others already control
 }

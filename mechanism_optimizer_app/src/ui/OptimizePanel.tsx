@@ -2,12 +2,16 @@ import { useEffect, useRef, useState } from 'react';
 import {
   AGGREGATE_LABEL,
   aggregate,
+  applyDesign,
+  limitMet,
   optimize,
-  sensitivities,
+  sensitivityOf,
   type Aggregate,
+  type DesignVar,
   type Model,
   type OptConfig,
   type OptProgress,
+  type Point,
   type Sensitivity,
   type SweepResult,
 } from '../core';
@@ -28,7 +32,7 @@ export function OptimizePanel(props: {
   result: SweepResult;
   selectedPoint: string | null;
   hasBaseline: boolean;
-  onApply: (x: number[]) => void;
+  onApply: (points: Point[]) => void;
   onUndo: () => void;
   onHideBaseline: () => void;
 }) {
@@ -37,36 +41,76 @@ export function OptimizePanel(props: {
   const setOpt = (fn: (o: OptConfig) => OptConfig) => update((m) => ({ ...m, optimization: fn(m.optimization) }));
   const metrics = seriesOptions(result);
   const unitOf = (key: string) => result.series.find((s) => s.key === key)?.unit ?? '';
+  // A ratio of two values of the same quantity has no unit.
+  const unitFor = (key: string, agg: Aggregate) => (agg === 'ratio' ? '' : unitOf(key));
+  const withUnit = (v: number, unit: string) => (unit ? `${fmt(v)} ${unit}` : fmt(v));
   const labelOf = (key: string) => result.series.find((s) => s.key === key)?.label ?? 'a quantity that no longer exists';
   const pointOptions: Option[] = model.points.map((p) => ({ value: p.id, label: p.name }));
   const pointName = (id: string) => model.points.find((p) => p.id === id)?.name ?? '(deleted point)';
 
   const [progress, setProgress] = useState<OptProgress | null>(null);
   const [running, setRunning] = useState(false);
+  const [stoppedEarly, setStoppedEarly] = useState(false);
+  const [cancelled, setCancelled] = useState(false);
+  const [runVars, setRunVars] = useState<DesignVar[]>([]);
   const [sens, setSens] = useState<Sensitivity[] | null>(null);
+  const [sensWork, setSensWork] = useState<{ done: number; total: number } | null>(null);
   const runFor = useRef<Model | null>(null);
+  const runModel = useRef<Model | null>(null);
   const timer = useRef<number | null>(null);
+  const sensTimer = useRef<number | null>(null);
 
   const stop = () => {
     if (timer.current !== null) window.clearTimeout(timer.current);
     timer.current = null;
     setRunning(false);
   };
+  const stopSens = () => {
+    if (sensTimer.current !== null) window.clearTimeout(sensTimer.current);
+    sensTimer.current = null;
+    setSensWork(null);
+  };
   // A result belongs to the model it was computed for: drop it when the model changes.
   useEffect(() => {
     if (runFor.current && runFor.current !== model) {
+      if (timer.current !== null) setCancelled(true);
       stop();
       setProgress(null);
+      setStoppedEarly(false);
       runFor.current = null;
     }
+    stopSens();
     setSens(null);
   }, [model]);
-  useEffect(() => stop, []);
+  useEffect(
+    () => () => {
+      stop();
+      stopSens();
+    },
+    [],
+  );
+
+  // Coordinate rows: a row without a point or with a reversed range stops the run; a row that
+  // repeats an earlier one is marked and left out of the run.
+  const rowProblems = opt.variables.map((v, i) => {
+    if (!model.points.some((p) => p.id === v.point)) return { block: true, text: 'Choose a point.' };
+    if (opt.variables.slice(0, i).some((q) => q.point === v.point && q.axis === v.axis))
+      return { block: false, text: 'Already listed above. This row is not used.' };
+    if (v.min > v.max) return { block: true, text: 'The first value is above the second. Swap them.' };
+    return null;
+  });
+  const blocking = rowProblems.filter((p) => p?.block).length;
+  const usedVars = opt.variables.filter((_, i) => !rowProblems[i]);
 
   const start = () => {
     stop();
     runFor.current = model;
-    const it = optimize(model);
+    const m: Model = { ...model, optimization: { ...model.optimization, variables: usedVars } };
+    runModel.current = m;
+    setRunVars(usedVars);
+    setStoppedEarly(false);
+    setCancelled(false);
+    const it = optimize(m);
     setRunning(true);
     const slice = () => {
       const t0 = performance.now();
@@ -89,18 +133,67 @@ export function OptimizePanel(props: {
   };
 
   const objectiveNow = aggregate(result, opt.objective.metric, opt.objective.aggregate);
-  const canRun = result.ok && opt.variables.length > 0 && Number.isFinite(objectiveNow);
+  const metricKnown = result.series.some((s) => s.key === opt.objective.metric);
+  const canRun = result.ok && usedVars.length > 0 && blocking === 0 && Number.isFinite(objectiveNow);
   const whyNot = !result.ok
     ? 'Fix the problems listed under Motion first: the mechanism has to reach its whole range with the loads held.'
     : opt.variables.length === 0
       ? 'Add at least one coordinate the optimizer may move.'
-      : !Number.isFinite(objectiveNow)
-        ? 'Choose a quantity to improve.'
-        : '';
+      : blocking > 0
+        ? `Fix the coordinate${blocking === 1 ? '' : 's'} marked above first.`
+        : usedVars.length === 0
+          ? 'Add at least one coordinate the optimizer may move.'
+          : !Number.isFinite(objectiveNow)
+            ? 'Choose a quantity to improve.'
+            : '';
+  const reached = result.steps.filter((st) => st.ok).length;
 
-  const done = progress?.done ? progress : null;
-  const improved = done && done.best.feasible && done.best !== done.initial && done.best.objective !== done.initial.objective;
-  const objUnit = unitOf(opt.objective.metric);
+  // A finished run, or one stopped by the user: both show the best design found.
+  const done = progress && (progress.done || (stoppedEarly && !running)) ? progress : null;
+  const relChange = done
+    ? Math.abs(done.best.objective - done.initial.objective) / Math.max(Math.abs(done.initial.objective), 1e-12)
+    : 0;
+  // Below 0.05 % the change is noise, not an improvement.
+  const improved =
+    done && done.best.feasible && done.best !== done.initial && (!done.initial.feasible || !done.initial.reachable || relChange >= 5e-4);
+  const ratio = done ? Math.abs(done.best.objective) / Math.abs(done.initial.objective) : 1;
+  const extreme = !!improved && Number.isFinite(ratio) && ratio > 0 && (ratio > 100 || ratio < 0.01);
+  const objUnit = unitFor(opt.objective.metric, opt.objective.aggregate);
+
+  // Point and axis for "Add coordinate": the first of X, Y, Z of that point not yet listed.
+  const addPoint =
+    props.selectedPoint && model.points.some((p) => p.id === props.selectedPoint) ? props.selectedPoint : (model.points[0]?.id ?? null);
+  const addAxis = addPoint
+    ? ([0, 1, 2] as const).find((a) => !opt.variables.some((v) => v.point === addPoint && v.axis === a))
+    : undefined;
+
+  // How much the goal changes per mm, one coordinate at a time so the page stays responsive.
+  const rankCoordinates = () => {
+    stopSens();
+    const m = model;
+    const jobs = m.points.flatMap((p) => ([0, 1, 2] as const).map((axis) => ({ point: p.id, axis })));
+    const out: Sensitivity[] = [];
+    if (jobs.length === 0) return;
+    let k = 0;
+    setSens(null);
+    setSensWork({ done: 0, total: jobs.length });
+    const slice = () => {
+      const t0 = performance.now();
+      do {
+        out.push(sensitivityOf(m, jobs[k].point, jobs[k].axis));
+        k++;
+      } while (k < jobs.length && performance.now() - t0 < 12);
+      if (k < jobs.length) {
+        setSensWork({ done: k, total: jobs.length });
+        sensTimer.current = window.setTimeout(slice, 0);
+      } else {
+        sensTimer.current = null;
+        setSensWork(null);
+        setSens(out);
+      }
+    };
+    sensTimer.current = window.setTimeout(slice, 0);
+  };
 
   const ranked = sens
     ? [...sens].filter((s) => Number.isFinite(s.perMm)).sort((a, b) => Math.abs(b.perMm) - Math.abs(a.perMm)).slice(0, 8)
@@ -150,9 +243,22 @@ export function OptimizePanel(props: {
             onChange={(v) => setOpt((o) => ({ ...o, objective: { ...o.objective, metric: v } }))}
           />
         </div>
-        <p className="now">
-          Now: <strong>{fmt(objectiveNow)}</strong> {objUnit}
-        </p>
+        {!opt.objective.metric || (!metricKnown && result.series.length > 0) ? (
+          <p className="now now-missing">
+            Choose a quantity to improve.{opt.objective.metric ? ' The one chosen before is no longer in the model.' : ''}
+          </p>
+        ) : (
+          <p className="now">
+            Now: <strong>{fmt(objectiveNow)}</strong> {objUnit}
+            {reached === 0 && result.steps.length > 0 && <span className="qualifier"> (no position of the range was reached)</span>}
+            {reached > 0 && reached < result.steps.length && (
+              <span className="qualifier">
+                {' '}
+                (from the {reached} of {result.steps.length} positions reached)
+              </span>
+            )}
+          </p>
+        )}
       </section>
 
       <section className="block">
@@ -163,8 +269,9 @@ export function OptimizePanel(props: {
             const set = (patch: Partial<typeof v>) =>
               setOpt((o) => ({ ...o, variables: o.variables.map((q, k) => (k === i ? { ...q, ...patch } : q)) }));
             const current = model.points.find((p) => p.id === v.point)?.pos[v.axis];
+            const problem = rowProblems[i];
             return (
-              <li key={i} className="var-row">
+              <li key={i} className={`var-row ${problem ? 'is-invalid' : ''}`}>
                 <div className="row">
                   <Pick label="Point" className="grow" value={v.point} options={pointOptions} onChange={(point) => set({ point })} />
                   <Pick
@@ -178,15 +285,32 @@ export function OptimizePanel(props: {
                     onClick={() => setOpt((o) => ({ ...o, variables: o.variables.filter((_, k) => k !== i) }))}
                   />
                 </div>
-                <div className="row">
+                <div className="row row-wrap">
                   <span className="field-label">from</span>
-                  <Num label={`${pointName(v.point)} ${AXIS_NAME[v.axis]} lowest (mm)`} value={v.min} onChange={(min) => set({ min })} />
+                  <Num
+                    label={`${pointName(v.point)} ${AXIS_NAME[v.axis]} lowest (mm)`}
+                    className={problem && v.min > v.max ? 'is-invalid' : ''}
+                    hint
+                    value={v.min}
+                    onChange={(min) => set({ min })}
+                  />
                   <span className="field-label">to</span>
-                  <Num label={`${pointName(v.point)} ${AXIS_NAME[v.axis]} highest (mm)`} value={v.max} onChange={(max) => set({ max })} />
+                  <Num
+                    label={`${pointName(v.point)} ${AXIS_NAME[v.axis]} highest (mm)`}
+                    className={problem && v.min > v.max ? 'is-invalid' : ''}
+                    hint
+                    value={v.max}
+                    onChange={(max) => set({ max })}
+                  />
                   <span className={`current ${current !== undefined && (current < Math.min(v.min, v.max) || current > Math.max(v.min, v.max)) ? 'is-out' : ''}`}>
                     {current === undefined ? '' : `mm, now ${fmt(current)}`}
                   </span>
                 </div>
+                {problem && (
+                  <p className={problem.block ? 'row-problem' : 'row-problem is-note'} role="status">
+                    {problem.text}
+                  </p>
+                )}
               </li>
             );
           })}
@@ -194,20 +318,25 @@ export function OptimizePanel(props: {
         <button
           type="button"
           className="add"
-          disabled={model.points.length === 0}
+          disabled={addPoint === null || addAxis === undefined}
           onClick={() =>
             setOpt((o) => {
-              const point = props.selectedPoint ?? model.points[0].id;
-              const usedAxes = o.variables.filter((v) => v.point === point).map((v) => v.axis);
-              const axis = ([0, 2, 1] as const).find((a) => !usedAxes.includes(a)) ?? 0;
-              const at = model.points.find((p) => p.id === point)?.pos[axis] ?? 0;
-              return { ...o, variables: [...o.variables, { point, axis, min: Math.round(at - 50), max: Math.round(at + 50) }] };
+              if (addPoint === null) return o;
+              // Recheck against the latest list, so a quick second click takes the next axis.
+              const axis = ([0, 1, 2] as const).find((a) => !o.variables.some((v) => v.point === addPoint && v.axis === a));
+              if (axis === undefined) return o;
+              const at = model.points.find((p) => p.id === addPoint)?.pos[axis] ?? 0;
+              return { ...o, variables: [...o.variables, { point: addPoint, axis, min: Math.round(at - 50), max: Math.round(at + 50) }] };
             })
           }
         >
-          Add coordinate{props.selectedPoint ? ` of ${pointName(props.selectedPoint)}` : ''}
+          {addPoint && addAxis !== undefined ? `Add ${pointName(addPoint)} ${AXIS_NAME[addAxis]}` : 'Add coordinate'}
         </button>
-        <p className="hint">Select a point in the 3D view, then add its coordinates here.</p>
+        <p className="hint">
+          {addPoint && addAxis === undefined
+            ? `X, Y and Z of ${pointName(addPoint)} are all listed. Select another point in the 3D view or the Points table.`
+            : 'Select a point in the 3D view, then add its coordinates here.'}
+        </p>
       </section>
 
       <section className="block">
@@ -218,7 +347,7 @@ export function OptimizePanel(props: {
             const set = (patch: Partial<typeof c>) =>
               setOpt((o) => ({ ...o, constraints: o.constraints.map((q, k) => (k === i ? { ...q, ...patch } : q)) }));
             const now = aggregate(result, c.metric, c.aggregate);
-            const met = Number.isFinite(now) && (c.op === '<=' ? now <= c.limit * (1 + 1e-6) + 1e-12 : now >= c.limit * (1 - 1e-6) - 1e-12);
+            const met = limitMet(now, c.op, c.limit);
             return (
               <li key={i} className="row row-wrap">
                 <Pick label="Summary" value={c.aggregate} options={AGG_OPTIONS} onChange={(v) => set({ aggregate: v as Aggregate })} />
@@ -233,8 +362,8 @@ export function OptimizePanel(props: {
                   ]}
                   onChange={(v) => set({ op: v as '<=' | '>=' })}
                 />
-                <Num label="Limit value" value={c.limit} step={0.1} onChange={(limit) => set({ limit })} />
-                <span className={`chip ${met ? 'chip-good' : 'chip-crit'}`}>now {fmt(now)}</span>
+                <Num label="Limit value" hint value={c.limit} step={0.1} onChange={(limit) => set({ limit })} />
+                <span className={`chip ${met ? 'chip-good' : 'chip-crit'}`}>now {withUnit(now, unitFor(c.metric, c.aggregate))}</span>
                 <RemoveButton
                   label="Remove this limit"
                   onClick={() => setOpt((o) => ({ ...o, constraints: o.constraints.filter((_, k) => k !== i) }))}
@@ -262,7 +391,14 @@ export function OptimizePanel(props: {
       <section className="block">
         <div className="button-row">
           {running ? (
-            <button type="button" className="button" onClick={stop}>
+            <button
+              type="button"
+              className="button"
+              onClick={() => {
+                stop();
+                setStoppedEarly(true);
+              }}
+            >
               Stop
             </button>
           ) : (
@@ -273,11 +409,15 @@ export function OptimizePanel(props: {
           {running && progress && (
             <span className="progress" role="status">
               <progress value={progress.evaluations} max={progress.budget} />
-              {progress.evaluations} designs tried, best {fmt(progress.best.objective)} {objUnit}
+              {progress.evaluations} designs tried, best {withUnit(progress.best.objective, objUnit)}
             </span>
           )}
+          {!canRun && !running && <span className="hint">{whyNot}</span>}
         </div>
-        {!canRun && !running && <p className="hint">{whyNot}</p>}
+        {cancelled && !running && <p className="hint">The last run was cancelled because the model changed.</p>}
+        {done && stoppedEarly && (
+          <p className="hint">The search was stopped early after {done.evaluations} designs. This is the best design found until then.</p>
+        )}
 
         {done && (
           <div className="outcome">
@@ -288,6 +428,12 @@ export function OptimizePanel(props: {
                   <span className="was">{fmt(done.initial.objective)}</span> to <strong>{fmt(done.best.objective)}</strong> {objUnit}{' '}
                   <span className="delta">{percentChange(done.initial.objective, done.best.objective)}</span>
                 </p>
+                {extreme && (
+                  <p className="issue issue-warning">
+                    The goal changed by more than a factor of 100. The mechanism is probably at or next to a locked (dead-centre)
+                    position, where forces grow without limit. Check the motion before using these points.
+                  </p>
+                )}
                 {!done.initial.feasible && done.initial.reachable && (
                   <p className="hint">The starting design did not meet every limit, so the comparison is with a design that was not allowed.</p>
                 )}
@@ -301,7 +447,7 @@ export function OptimizePanel(props: {
                     </tr>
                   </thead>
                   <tbody>
-                    {opt.variables.map((v, i) => {
+                    {runVars.map((v, i) => {
                       const atBound = Math.abs(done.best.x[i] - v.min) < 0.005 || Math.abs(done.best.x[i] - v.max) < 0.005;
                       return (
                         <tr key={i}>
@@ -319,15 +465,19 @@ export function OptimizePanel(props: {
                 </table>
                 {opt.constraints.length > 0 && (
                   <ul className="chips">
-                    {opt.constraints.map((c, i) => (
-                      <li key={i} className="chip chip-good">
-                        {labelOf(c.metric)} {c.aggregate}: {fmt(done.best.constraintValues[i])} ({c.op === '<=' ? 'at most' : 'at least'} {fmt(c.limit)})
-                      </li>
-                    ))}
+                    {opt.constraints.map((c, i) => {
+                      const u = unitFor(c.metric, c.aggregate);
+                      return (
+                        <li key={i} className="chip chip-good">
+                          {AGGREGATE_LABEL[c.aggregate]} of {labelOf(c.metric)}: {withUnit(done.best.constraintValues[i], u)},{' '}
+                          {c.op === '<=' ? 'at most' : 'at least'} {withUnit(c.limit, u)}
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
                 <div className="button-row">
-                  <button type="button" className="button button-primary" onClick={() => props.onApply(done.best.x)}>
+                  <button type="button" className="button button-primary" onClick={() => runModel.current && props.onApply(applyDesign(runModel.current, done.best.x).points)}>
                     Use these points
                   </button>
                   <button type="button" className="button button-quiet" onClick={() => setProgress(null)}>
@@ -336,7 +486,10 @@ export function OptimizePanel(props: {
                 </div>
               </>
             ) : done.best.feasible ? (
-              <p className="hint">No better design was found inside the ranges. The current points are already the best of {done.evaluations} designs tried.</p>
+              <p className="hint">
+                No better design was found inside the ranges. The current points are already the best of {done.evaluations} designs
+                tried{stoppedEarly ? ' before the search was stopped' : ''}.
+              </p>
             ) : (
               <p className="issue issue-warning">
                 No design inside the ranges reaches the whole range of motion and meets every limit. Widen a range or relax a limit.
@@ -349,9 +502,23 @@ export function OptimizePanel(props: {
       <section className="block">
         <h2>Which coordinates matter most</h2>
         <p className="hint">How much the goal quantity changes when a point moves 1 mm along one axis, for every point in the model.</p>
-        <button type="button" className="add" disabled={!result.ok || !Number.isFinite(objectiveNow)} onClick={() => setSens(sensitivities(model))}>
-          Rank coordinates
-        </button>
+        <div className="button-row">
+          {sensWork ? (
+            <>
+              <button type="button" className="add" onClick={stopSens}>
+                Stop ranking
+              </button>
+              <span className="progress" role="status">
+                <progress value={sensWork.done} max={sensWork.total} />
+                Working… {sensWork.done} of {sensWork.total} coordinates
+              </span>
+            </>
+          ) : (
+            <button type="button" className="add" disabled={!result.ok || !Number.isFinite(objectiveNow)} onClick={rankCoordinates}>
+              Rank coordinates
+            </button>
+          )}
+        </div>
         {ranked && ranked.length > 0 && (
           <table className="values sens">
             <tbody>

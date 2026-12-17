@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { PRESETS, applyDesign, runSweep, type Model, type Point } from '../core';
+import { PRESETS, runSweep, type Model, type Point } from '../core';
 import { GROUND } from '../core';
 import { ModelEditor } from './ModelEditor';
 import { MotionPanel } from './MotionPanel';
@@ -54,6 +54,9 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
   const [playing, setPlaying] = useState(false);
   const [rightTab, setRightTab] = useState<'motion' | 'optimize'>('motion');
   const [seriesKey, setSeriesKey] = useState('');
+  // One level of undo for Reset and the example picker: the model they replaced.
+  const [undo, setUndo] = useState<Saved | null>(null);
+  const undoFor = useRef<Model | null>(null);
 
   const result = useMemo(() => runSweep(model), [model]);
 
@@ -80,6 +83,15 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
     return () => window.clearTimeout(t);
   }, [model, presetId, baseline]);
 
+  // The undo offer lasts until the replacement model is edited.
+  useEffect(() => {
+    if (undo && model !== undoFor.current) setUndo(null);
+  }, [model]);
+  // A deleted point cannot stay selected.
+  useEffect(() => {
+    if (selectedPoint && !model.points.some((p) => p.id === selectedPoint)) setSelectedPoint(null);
+  }, [model, selectedPoint]);
+
   const lastStep = Math.max(0, result.steps.length - 1);
   const shownStep = Math.min(stepIndex, lastStep);
   const activeSeries = result.series.some((s) => s.key === seriesKey)
@@ -103,17 +115,32 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
     return () => cancelAnimationFrame(raf);
   }, [playing, lastStep]);
 
-  const loadPreset = (id: string) => {
-    const preset = PRESETS.find((p) => p.id === id);
-    setModel(preset ? preset.make() : blankModel());
-    setPresetId(id);
-    setBaseline(null);
+  const pristine = (id: string): Model => PRESETS.find((p) => p.id === id)?.make() ?? blankModel();
+  const show = (next: Saved) => {
+    setModel(next.model);
+    setPresetId(next.presetId);
+    setBaseline(next.baseline);
     setSelectedPoint(null);
     setStepIndex(0);
     setPlaying(false);
     setSeriesKey('');
     setFitNonce((n) => n + 1);
   };
+  const loadPreset = (id: string) => {
+    const next = pristine(id);
+    // Keep what is replaced when it holds work: anything that differs from its untouched example.
+    const changed = JSON.stringify(model) !== JSON.stringify(pristine(presetId)) || baseline !== null;
+    setUndo(changed ? { model, presetId, baseline } : null);
+    undoFor.current = next;
+    show({ model: next, presetId: id, baseline: null });
+  };
+  const undoReplace = () => {
+    if (!undo) return;
+    undoFor.current = null;
+    setUndo(null);
+    show(undo);
+  };
+
 
   const step = result.steps[shownStep];
   const presetOptions = [
@@ -133,6 +160,16 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
           <button type="button" className="button button-quiet" onClick={() => loadPreset(presetId)}>
             Reset
           </button>
+          {undo && (
+            <button
+              type="button"
+              className="button button-undo"
+              onClick={undoReplace}
+              title={`Bring back ${undo.model.name || 'the model'} as it was before`}
+            >
+              Undo
+            </button>
+          )}
         </div>
         <p className="units">Lengths in mm, forces in N, masses in kg. Z points up.</p>
       </header>
@@ -220,9 +257,9 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
               result={result}
               selectedPoint={selectedPoint}
               hasBaseline={!!baselineModel}
-              onApply={(x) => {
+              onApply={(points) => {
                 setBaseline(model.points);
-                setModel(applyDesign(model, x));
+                setModel({ ...model, points });
               }}
               onUndo={() => {
                 if (baseline) setModel({ ...model, points: baseline });

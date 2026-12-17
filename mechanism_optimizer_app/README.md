@@ -70,6 +70,8 @@ position.
 | `src/ui/` | React interface: model tables, 3D view, chart, panels |
 | `tests/core.test.ts` | solver tests |
 | `tests/complex.test.ts` | many-part mechanisms against physical laws and closed forms |
+| `tests/random.test.ts` | 120 generated mechanisms against the same laws |
+| `tests/regressions.test.ts` | one test per defect found in review |
 | `tests/models.ts`, `tests/invariants.ts` | test mechanisms and the independent checks |
 
 The core has no browser dependencies and can be used from a script:
@@ -115,7 +117,27 @@ It also compares against closed-form answers: motor torques of the serial arm
 platform (an independent 6 x 6 solve), and the height and ram force of the
 scissor lift.
 
+`tests/random.test.ts` generates 120 mechanisms from seeds: trees of three to
+eight parts joined by hinges, slides, welds, turn-and-slide and ball joints,
+held by motors and actuators, some with an extra rod closing a loop or one
+actuator too many. Each must pass the same assembly, balance and work checks,
+and where an actuator runs out of stroke inside the range, the positions
+reached must form one stretch around the drawn position. (During development
+the reported end of travel of ten single-joint cases was compared with the
+analytic stroke limit; the regression suite keeps one such case.)
+
+`tests/regressions.test.ts` pins down every defect found by an independent
+code review and an independent browser test (ranges entered backwards, a motor
+and an actuator on one hinge, an actuator in line with its hinge, duplicate
+ids, almost-parallel axes, optimizer limits of zero, starting designs outside
+the allowed ranges).
+
 ### Conventions worth knowing
+
+- The range of motion is walked from the drawn position outwards in both
+  directions. A position counts as reached only if it can be reached by
+  continuous motion from the drawn position; beyond an end of travel the
+  positions in that direction are marked unreachable, the others are kept.
 
 - A joint's reaction force and moment are what the joint applies to its second
   part, with the moment taken about the joint point on that part. For a sliding
@@ -123,9 +145,12 @@ scissor lift.
   parts changes the reported moment (the physics is the same).
 - Joint angles are continuous over a range: a full turn reads 360, not 0.
 - If the moving actuator forces another actuator to change length (they act on
-  the same freedom), the other one is let go and the tool says so. If two
+  the same freedom), the other one is let go and the tool says so; if a
+  different actuator could have been let go instead, it names both. If two
   actuators or motors hold the same freedom, the way the load is shared between
-  them is not unique and the tool says so.
+  them is not unique and the tool says so. An actuator that the joints alone
+  hold fixed (its line passes through the hinge it should turn) is called out:
+  its force cannot be determined.
 
 ## Known limits
 
@@ -136,8 +161,12 @@ scissor lift.
 - When constraints repeat each other, actuator forces are still exact, but the
   split of reaction forces between the joints involved is one of several
   possible answers. The tool says when this applies.
-- Near a locked (toggle) position the mechanism can switch to its other
-  assembly; watch the 3D view when forces spike.
+- Near a locked (dead-centre) position forces grow without limit and the
+  mechanism can continue on either of two assemblies; watch the 3D view when
+  forces spike. A mechanism drawn exactly at dead centre of the motion you ask
+  for is refused with a message; draw it slightly away from that position.
+- Hinges in a closed chain need exactly parallel axes (or ball joints) to
+  move. Axes that differ in a late digit are pointed out, not corrected.
 - The optimizer is a global sampling followed by local searches. It is
   repeatable and was consistent on the examples, but it does not prove that a
   result is the global best.

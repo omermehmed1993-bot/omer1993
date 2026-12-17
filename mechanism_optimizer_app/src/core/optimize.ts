@@ -65,7 +65,23 @@ export interface Evaluation {
   feasible: boolean; // reachable and every limit met
 }
 
-export function evaluateDesign(model: Model, x: number[], objScale: number): Evaluation {
+/** Whether a value meets a limit, with one part in a million of slack for rounding. Shared with the interface. */
+export function limitMet(value: number, op: '<=' | '>=', limit: number): boolean {
+  if (!Number.isFinite(value)) return false;
+  const slack = 1e-6 * Math.abs(limit) + 1e-12;
+  return op === '<=' ? value <= limit + slack : value >= limit - slack;
+}
+
+/** Costs are ordered in tiers: a design that meets every limit, one that breaks a limit, one that cannot move through the range. */
+const UNREACHABLE = 1e6;
+const WORST_REACHABLE = 0.9 * UNREACHABLE;
+const WORST_PENALTY = 1e4;
+
+/**
+ * `limitScales` gives the typical size of each limited quantity, so that a
+ * limit of zero is judged against the quantity and not against zero.
+ */
+export function evaluateDesign(model: Model, x: number[], objScale: number, limitScales?: number[]): Evaluation {
   const opt = model.optimization;
   const res = runSweep(applyDesign(model, x));
   const total = res.steps.length;
@@ -80,12 +96,12 @@ export function evaluateDesign(model: Model, x: number[], objScale: number): Eva
   };
   if (total === 0) return out;
   if (bad > 0) {
-    out.cost = 1e6 * (1 + bad / total);
+    out.cost = UNREACHABLE * (1 + bad / total);
     return out;
   }
   const obj = aggregate(res, opt.objective.metric, opt.objective.aggregate);
   if (!Number.isFinite(obj)) {
-    out.cost = 1e6;
+    out.cost = UNREACHABLE;
     return out;
   }
   out.reachable = true;
@@ -95,14 +111,14 @@ export function evaluateDesign(model: Model, x: number[], objScale: number): Eva
   opt.constraints.forEach((con, i) => {
     const v = aggregate(res, con.metric, con.aggregate);
     out.constraintValues[i] = v;
-    const scale = Math.max(Math.abs(con.limit), 1e-9);
+    const scale = Math.max(Math.abs(con.limit), limitScales?.[i] ?? 0, 1e-9);
     const excess = Number.isFinite(v) ? (con.op === '<=' ? v - con.limit : con.limit - v) / scale : 1;
-    if (excess > 1e-6) {
+    if (!limitMet(v, con.op, con.limit)) {
       feasible = false;
-      cost += 100 * excess + 1;
+      cost += Math.min(100 * Math.max(excess, 0) + 1, WORST_PENALTY);
     }
   });
-  out.cost = cost;
+  out.cost = Math.min(cost, WORST_REACHABLE);
   out.feasible = feasible;
   return out;
 }
@@ -138,7 +154,12 @@ export function* optimize(model: Model, seed = 1): Generator<OptProgress, OptPro
   const x0 = clamp(currentDesign(model));
   const first = evaluateDesign(model, currentDesign(model), 1);
   const objScale = Number.isFinite(first.objective) && first.objective !== 0 ? Math.abs(first.objective) : 1;
-  const initial = evaluateDesign(model, currentDesign(model), objScale);
+  // A limited quantity is judged against its own size in the current design.
+  const limitScales = first.constraintValues.map((v) => (Number.isFinite(v) ? Math.abs(v) : 0));
+  const evaluate = (x: number[]) => evaluateDesign(model, x, objScale, limitScales);
+  const initial = evaluate(currentDesign(model));
+  // The current design is the starting "best" only if it lies inside the allowed ranges.
+  const inside = currentDesign(model).every((v, i) => v >= lo[i] && v <= hi[i]);
 
   const nSample = dim === 0 ? 0 : Math.min(80 * dim, 480);
   const nLocal = 120 * dim;
@@ -146,12 +167,12 @@ export function* optimize(model: Model, seed = 1): Generator<OptProgress, OptPro
   const N_RESTARTS = 2; // fresh searches around the best design found
   const budget = 1 + nSample + (N_STARTS + N_RESTARTS) * nLocal;
   let evaluations = 1;
-  let best = initial;
-  const history: number[] = [initial.objective];
+  let best = inside ? initial : evaluate(x0);
+  const history: number[] = [best.objective];
   const progress = (done: boolean): OptProgress => ({ evaluations, budget, initial, best, history, done });
 
   const run = (x: number[]): Evaluation => {
-    const e = evaluateDesign(model, x, objScale);
+    const e = evaluate(x);
     evaluations++;
     if (better(e, best)) {
       best = e;
@@ -164,7 +185,7 @@ export function* optimize(model: Model, seed = 1): Generator<OptProgress, OptPro
   yield progress(false);
 
   // 1. Spread samples over the whole box (Latin hypercube).
-  const samples: Evaluation[] = [evaluateDesign(model, x0, objScale)];
+  const samples: Evaluation[] = [inside ? initial : best];
   const perm = vars.map(() => {
     const idx = Array.from({ length: nSample }, (_, k) => k);
     for (let k = nSample - 1; k > 0; k--) {
@@ -250,7 +271,7 @@ export function* optimize(model: Model, seed = 1): Generator<OptProgress, OptPro
 
   // Prefer round coordinates (0.01 mm, then 0.001 mm) when they are as good.
   for (const grid of [100, 1000]) {
-    const rounded = evaluateDesign(model, clamp(best.x.map((v) => Math.round(v * grid) / grid)), objScale);
+    const rounded = evaluate(clamp(best.x.map((v) => Math.round(v * grid) / grid)));
     evaluations++;
     if (rounded.feasible === best.feasible && rounded.cost <= best.cost + 1e-4 * Math.max(1, Math.abs(best.cost))) {
       best = rounded;
@@ -276,10 +297,10 @@ export interface Sensitivity {
 }
 
 /** How much the objective changes when each hardpoint coordinate moves by 1 mm. */
-export function sensitivities(model: Model, step = 0.5): Sensitivity[] {
+/** Change of the goal per mm of one point coordinate (central difference). */
+export function sensitivityOf(model: Model, pointId: string, axis: 0 | 1 | 2, step = 0.5): Sensitivity {
   const { metric, aggregate: agg } = model.optimization.objective;
-  const out: Sensitivity[] = [];
-  const value = (pointId: string, axis: number, delta: number): number => {
+  const value = (delta: number): number => {
     const points = model.points.map((p) => {
       if (p.id !== pointId) return p;
       const pos = [...p.pos] as typeof p.pos;
@@ -289,12 +310,14 @@ export function sensitivities(model: Model, step = 0.5): Sensitivity[] {
     const res = runSweep({ ...model, points });
     return res.steps.every((s) => s.ok && s.balanced) ? aggregate(res, metric, agg) : NaN;
   };
+  return { point: pointId, axis, perMm: (value(step) - value(-step)) / (2 * step) };
+}
+
+/** The same for every coordinate of every point. Use `sensitivityOf` to spread the work over time. */
+export function sensitivities(model: Model, step = 0.5): Sensitivity[] {
+  const out: Sensitivity[] = [];
   for (const p of model.points) {
-    for (const axis of [0, 1, 2] as const) {
-      const up = value(p.id, axis, step);
-      const down = value(p.id, axis, -step);
-      out.push({ point: p.id, axis, perMm: (up - down) / (2 * step) });
-    }
+    for (const axis of [0, 1, 2] as const) out.push(sensitivityOf(model, p.id, axis, step));
   }
   return out;
 }

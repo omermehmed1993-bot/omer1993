@@ -16,6 +16,7 @@ import {
   type Joint,
   type Model,
   type SeriesInfo,
+  type StepResult,
   type SweepResult,
   type Vec3,
   type Wrench,
@@ -124,13 +125,26 @@ export function validateModel(model: Model): Issue[] {
   const points = new Map(model.points.map((p) => [p.id, p]));
   const bodies = new Map(model.bodies.map((b) => [b.id, b]));
   if (!bodies.has(GROUND)) err('The model has no fixed body.');
+  // Every id must be unique: results are stored by id.
+  const repeated = (kind: string, items: { id: string; name: string }[]) => {
+    const seen = new Map<string, string>();
+    for (const it of items) {
+      const first = seen.get(it.id);
+      if (first !== undefined) err(`${kind} "${it.name}" and "${first}" have the same internal id "${it.id}". Remove one of them and add it again.`);
+      else seen.set(it.id, it.name);
+    }
+  };
+  repeated('Points', model.points);
+  repeated('Bodies', model.bodies);
+  repeated('Joints, rods or actuators', [...model.joints, ...model.links]);
+  repeated('Loads', model.loads);
   for (const p of model.points) {
     if (!p.pos.every((v) => Number.isFinite(v))) err(`Point "${p.name}" has a coordinate that is not a number.`);
   }
   for (const j of model.joints) {
-    if (!bodies.has(j.bodyA) || !bodies.has(j.bodyB)) err(`Joint "${j.name}" refers to a body that does not exist.`);
-    else if (j.bodyA === j.bodyB) err(`Joint "${j.name}" connects a body to itself.`);
-    if (!points.has(j.point)) err(`Joint "${j.name}" refers to a point that does not exist.`);
+    if (!bodies.has(j.bodyA) || !bodies.has(j.bodyB)) err(`Joint "${j.name}" refers to a body that does not exist. Choose the two bodies it connects.`);
+    else if (j.bodyA === j.bodyB) err(`Joint "${j.name}" connects a body to itself. Choose two different bodies.`);
+    if (!points.has(j.point)) err(`Joint "${j.name}" refers to a point that does not exist. Choose its point.`);
     if (j.type !== 'spherical' && j.type !== 'fixed' && !(norm(j.axis) > 1e-9)) {
       err(`Joint "${j.name}" needs an axis that is not zero.`);
     }
@@ -141,10 +155,11 @@ export function validateModel(model: Model): Issue[] {
   for (const l of model.links) {
     const pa = points.get(l.pointA);
     const pb = points.get(l.pointB);
-    if (!bodies.has(l.bodyA) || !bodies.has(l.bodyB)) err(`Link "${l.name}" refers to a body that does not exist.`);
-    else if (l.bodyA === l.bodyB) err(`Link "${l.name}" connects a body to itself.`);
-    if (!pa || !pb) err(`Link "${l.name}" refers to a point that does not exist.`);
-    else if (!(norm(sub(pa.pos, pb.pos)) > 1e-9)) err(`Link "${l.name}" has zero length.`);
+    const what = l.kind === 'rod' ? 'Rod' : 'Actuator';
+    if (!bodies.has(l.bodyA) || !bodies.has(l.bodyB)) err(`${what} "${l.name}" refers to a body that does not exist. Choose a body for each end.`);
+    else if (l.bodyA === l.bodyB) err(`${what} "${l.name}" has both ends on the same body. Put its ends on two different bodies.`);
+    if (!pa || !pb) err(`${what} "${l.name}" refers to a point that does not exist. Choose a point for each end.`);
+    else if (!(norm(sub(pa.pos, pb.pos)) > 1e-9)) err(`${what} "${l.name}" has zero length. Give its two ends different points.`);
   }
   for (const l of model.loads) {
     if (!bodies.has(l.body)) err(`Load "${l.name}" refers to a body that does not exist.`);
@@ -153,6 +168,7 @@ export function validateModel(model: Model): Issue[] {
     if (!l.force.every((v) => Number.isFinite(v))) err(`Load "${l.name}" has a force that is not a number.`);
   }
   const attached = bodyPoints(model);
+  const noCom: string[] = [];
   for (const b of model.bodies) {
     if (b.id === GROUND) continue;
     if (b.com && !points.has(b.com)) err(`Body "${b.name}" has a centre of mass point that does not exist.`);
@@ -161,9 +177,23 @@ export function validateModel(model: Model): Issue[] {
       model.joints.some((j) => j.bodyA === b.id || j.bodyB === b.id) ||
       model.links.some((l) => l.bodyA === b.id || l.bodyB === b.id);
     if (!used) warn(`Body "${b.name}" is not connected to anything.`);
-    if (b.mass > 0 && !b.com && (attached.get(b.id)?.length ?? 0) > 0) {
-      warn(`Body "${b.name}" has mass but no centre of mass point; the middle of its points is used.`);
+    if (b.mass > 0 && !b.com && (attached.get(b.id)?.length ?? 0) > 0) noCom.push(b.name);
+  }
+  if (noCom.length === 1) warn(`Body "${noCom[0]}" has mass but no centre of mass point; the middle of its points is used.`);
+  else if (noCom.length > 1) {
+    warn(`${noCom.length} bodies have mass but no centre of mass point (${noCom.slice(0, 4).map((n) => `"${n}"`).join(', ')}${noCom.length > 4 ? ' and others' : ''}); the middle of each body's points is used.`);
+  }
+  // Axes that are meant to be parallel but differ in a late digit lock a loop of hinges.
+  const axial = model.joints.filter((j) => j.type !== 'spherical' && j.type !== 'fixed' && norm(j.axis) > 1e-9);
+  const skew: string[] = [];
+  for (let i = 0; i < axial.length && skew.length < 3; i++) {
+    for (let k = i + 1; k < axial.length && skew.length < 3; k++) {
+      const angle = norm(cross(normalize(axial[i].axis), normalize(axial[k].axis))); // sine of the angle between them
+      if (angle > 1e-12 && angle < 2e-3) skew.push(`"${axial[i].name}" and "${axial[k].name}" (${(Math.asin(angle) / DEG).toPrecision(2)} deg apart)`);
     }
+  }
+  if (skew.length > 0) {
+    warn(`The axes of ${skew.join('; ')} are almost, but not exactly, parallel. If they are meant to be parallel, type the same axis for both: a closed chain of hinges whose axes differ even slightly cannot move.`);
   }
   const d = model.sweep.driver;
   if (d.kind === 'joint') {
@@ -175,7 +205,7 @@ export function validateModel(model: Model): Issue[] {
   } else {
     const l = model.links.find((x) => x.id === d.id);
     if (!l) err('Choose which joint or actuator to move through its range.');
-    else if (l.kind !== 'actuator') err(`Link "${l.name}" is a fixed-length rod and cannot be the driver.`);
+    else if (l.kind !== 'actuator') err(`"${l.name}" is a fixed-length rod and cannot be moved through a range. Make it an actuator or move something else.`);
   }
   if (!(model.sweep.steps >= 1) || !Number.isFinite(model.sweep.from) || !Number.isFinite(model.sweep.to)) {
     err('The range of motion needs a start, an end and at least one step.');
@@ -209,11 +239,17 @@ export function compile(model: Model): Compiled {
   // Characteristic length: the size of the hardpoint cloud.
   let lo: Vec3 = [Infinity, Infinity, Infinity];
   let hi: Vec3 = [-Infinity, -Infinity, -Infinity];
-  for (const p of model.points) {
-    lo = [Math.min(lo[0], p.pos[0]), Math.min(lo[1], p.pos[1]), Math.min(lo[2], p.pos[2])];
-    hi = [Math.max(hi[0], p.pos[0]), Math.max(hi[1], p.pos[1]), Math.max(hi[2], p.pos[2])];
+  // Only points that something is attached to count: a stray reference point far away must not
+  // change the scaling or the step size.
+  const inUse = new Set<string>();
+  for (const ids of attached.values()) for (const id of ids) inUse.add(id);
+  for (const id of inUse) {
+    const pos = pts.get(id);
+    if (!pos) continue;
+    lo = [Math.min(lo[0], pos[0]), Math.min(lo[1], pos[1]), Math.min(lo[2], pos[2])];
+    hi = [Math.max(hi[0], pos[0]), Math.max(hi[1], pos[1]), Math.max(hi[2], pos[2])];
   }
-  const Lc = model.points.length ? Math.max(1, norm(sub(hi, lo))) : 1;
+  const Lc = Number.isFinite(lo[0]) ? Math.max(1, norm(sub(hi, lo))) : 1;
 
   const passive: Prim[] = [];
   const effort: Prim[] = [];
@@ -532,6 +568,9 @@ export function analyze(c: Compiled): { analysis: Analysis; kin: Prim[]; issue: 
   const rLocked = jacobianRank(c, [...c.passive, ...c.effort], st);
   const driver = c.drive ?? c.driveEffort;
   const followers: string[] = [];
+  const alternatives: string[] = [];
+  const shared: string[] = [];
+  const idle: string[] = [];
   let issue: Issue | null = null;
   const kin: Prim[] = [...c.passive];
   let rKin = rPassive;
@@ -541,19 +580,41 @@ export function analyze(c: Compiled): { analysis: Analysis; kin: Prim[]; issue: 
     if (rKin === rPassive) {
       issue = {
         level: 'error',
-        message: `${c.driverLabel} cannot change: the joints and rods already hold it fixed.`,
+        message: `${c.driverLabel} cannot change in the drawn position: the joints and rods hold it fixed there. Either the mechanism is locked, or it is drawn exactly at a dead-centre position of this motion. Move a different joint or actuator, or draw the mechanism slightly away from that position.`,
       };
     }
   }
   if (!issue) {
+    const held: Prim[] = [];
+    const dependent: Prim[] = [];
     for (const e of c.effort) {
       if (e === driver) continue;
       const r = jacobianRank(c, [...kin, e], st);
       if (r > rKin) {
         kin.push(e);
+        held.push(e);
         rKin = r;
       } else {
-        followers.push(tagId(e));
+        dependent.push(e);
+      }
+    }
+    // Why each remaining actuator cannot hold a position of its own.
+    if (dependent.length > 0) {
+      const still = [...c.passive, ...held];
+      const rStill = jacobianRank(c, still, st);
+      const moving: Prim[] = [];
+      for (const e of dependent) {
+        if (jacobianRank(c, [...c.passive, e], st) === rPassive) idle.push(tagId(e));
+        else if (jacobianRank(c, [...still, e], st) === rStill) shared.push(tagId(e));
+        else moving.push(e);
+      }
+      for (const e of moving) followers.push(tagId(e));
+      // A follower was chosen by list order. Any held actuator that could take its place is named.
+      if (moving.length > 0) {
+        for (const h of held) {
+          const others = kin.filter((x) => x !== h);
+          if (moving.some((f) => jacobianRank(c, [...others, f], st) === rKin)) alternatives.push(tagId(h));
+        }
       }
     }
   }
@@ -563,6 +624,9 @@ export function analyze(c: Compiled): { analysis: Analysis; kin: Prim[]; issue: 
       dofLocked: c.n - rLocked,
       redundant: totalRows(c.passive) - rPassive,
       followers,
+      alternatives,
+      shared,
+      idle,
       free: c.n - rKin,
       repeatedActuators: c.effort.length - (rLocked - rPassive),
     },
@@ -940,17 +1004,40 @@ export function runSweep(model: Model): SweepResult {
   // continuous past half a turn (a crank at 300 deg reads 300, not -60).
   let angles: Record<string, number> = {};
   let anglesGood: Record<string, number> = {};
+  const mid = newState(c); // last pose solved inside the current move
   const moveTo = (target: number): boolean => {
     const parts = Math.max(1, Math.ceil(Math.abs(target - at) / stride - 1e-9));
-    for (let i = 1; i <= parts; i++) {
-      setDriver(at + ((target - at) * i) / parts);
-      if (!solvePose(c, kin, st, kw)) {
-        st.p.set(good.p);
-        st.R.set(good.R);
-        angles = { ...anglesGood };
-        return false;
+    const full = (target - at) / parts;
+    let step = full;
+    let pos = at;
+    let anglesMid = anglesGood;
+    mid.p.set(good.p);
+    mid.R.set(good.R);
+    while (Math.abs(target - pos) > 1e-12 * Math.max(1, Math.abs(target), Math.abs(at))) {
+      const last = Math.abs(target - pos) <= Math.abs(step) * (1 + 1e-9);
+      const next = last ? target : pos + step;
+      setDriver(next);
+      if (solvePose(c, kin, st, kw)) {
+        readMeasures(c, st, angles, angles, true);
+        pos = next;
+        mid.p.set(st.p);
+        mid.R.set(st.R);
+        anglesMid = { ...angles };
+        if (Math.abs(step) < Math.abs(full)) step *= 2; // back towards the normal stride
+      } else {
+        // Close to the end of its travel a mechanism moves a long way for a small change of the
+        // driver, so the same target is approached in smaller moves before it is given up.
+        st.p.set(mid.p);
+        st.R.set(mid.R);
+        angles = { ...anglesMid };
+        step /= 2;
+        if (Math.abs(step) < Math.abs(full) / 256) {
+          st.p.set(good.p);
+          st.R.set(good.R);
+          angles = { ...anglesGood };
+          return false;
+        }
       }
-      readMeasures(c, st, angles, angles, true);
     }
     good.p.set(st.p);
     good.R.set(st.R);
@@ -959,26 +1046,44 @@ export function runSweep(model: Model): SweepResult {
     return true;
   };
 
-  // From the design configuration (driver = 0) to the start of the range, then
-  // through it. Once a position cannot be reached, the ones beyond it cannot
-  // be reached by continuous motion either.
-  let alive = from === 0 ? true : moveTo(from);
-  for (let k = 0; k <= steps; k++) {
-    const s = from + ds * k;
-    const values: Record<string, number> = {};
-    const wrenches: Record<string, Wrench> = {};
-    if (alive) alive = moveTo(s);
-    const ok = alive;
-    let balanced = false;
-    if (ok) {
-      balanced = solveStatics(c, stat, st, sw);
-      readValues(c, stat, st, sw.lam, values, wrenches);
-      readMeasures(c, st, angles, values, false);
-    } else {
-      for (const info of c.series) values[info.key] = NaN;
+  // Two walks, both starting from the drawn position (driver = 0): one through
+  // the positions above it and one through those below it, nearest first.
+  // Once a position cannot be reached, the ones beyond it in that direction
+  // cannot be reached by continuous motion either; the other direction is
+  // unaffected.
+  const design = newState(c);
+  const order = Array.from({ length: steps + 1 }, (_, k) => k);
+  const valueOf = (k: number) => from + ds * k;
+  const up = order.filter((k) => valueOf(k) >= 0).sort((x, y) => valueOf(x) - valueOf(y));
+  const down = order.filter((k) => valueOf(k) < 0).sort((x, y) => valueOf(y) - valueOf(x));
+  const results: StepResult[] = new Array(steps + 1);
+  for (const walk of [up, down]) {
+    st.p.set(design.p);
+    st.R.set(design.R);
+    good.p.set(design.p);
+    good.R.set(design.R);
+    at = 0;
+    angles = {};
+    anglesGood = {};
+    let alive = true;
+    for (const k of walk) {
+      const s = valueOf(k);
+      const values: Record<string, number> = {};
+      const wrenches: Record<string, Wrench> = {};
+      if (alive) alive = moveTo(s);
+      const ok = alive;
+      let balanced = false;
+      if (ok) {
+        balanced = solveStatics(c, stat, st, sw);
+        readValues(c, stat, st, sw.lam, values, wrenches);
+        readMeasures(c, st, angles, values, false);
+      } else {
+        for (const info of c.series) values[info.key] = NaN;
+      }
+      results[k] = { s, ok, balanced, values, wrenches, poses: snapshot(c, good) };
     }
-    base.steps.push({ s, ok, balanced, values, wrenches, poses: snapshot(c, good) });
   }
+  base.steps = results;
   setDriver(0);
 
   const reached = base.steps.filter((x) => x.ok).length;
@@ -1007,13 +1112,29 @@ export function runSweep(model: Model): SweepResult {
   if (analysis.redundant > 0) {
     issues.push({
       level: 'warning',
-      message: `${analysis.redundant} ${plural(analysis.redundant, 'constraint repeats', 'constraints repeat')} what other joints already enforce. Actuator forces are still exact; the split of reaction forces between those joints is one of several possible.`,
+      message: `${analysis.redundant} ${plural(analysis.redundant, 'constraint repeats', 'constraints repeat')} what other joints already enforce. Actuator and motor efforts are not affected, but the split of reaction forces between the joints involved is one of several possible, so do not use those reactions as a goal or a limit.`,
     });
   }
-  if (analysis.repeatedActuators > 0) {
+  const nameOf = (id: string): string =>
+    model.links.find((l) => l.id === id)?.name ?? model.joints.find((j) => j.id === id)?.name ?? id;
+  const list = (ids: string[]): string => ids.map((id) => `"${nameOf(id)}"`).join(', ');
+  if (analysis.followers.length > 0 && analysis.alternatives.length > 0) {
     issues.push({
       level: 'warning',
-      message: `${analysis.repeatedActuators} ${plural(analysis.repeatedActuators, 'actuator or motor acts', 'actuators or motors act')} on a motion that others already control. Their combined effect is right, but how the effort is shared between them is one of several possible splits.`,
+      message: `${list(analysis.followers)} ${plural(analysis.followers.length, 'is', 'are')} let go to follow the motion, while ${list(analysis.alternatives)} ${plural(analysis.alternatives.length, 'holds', 'hold')} position. The other way round is just as possible and gives a different motion; the one later in the list is let go. To hold a part still for certain, replace its actuator with a rod.`,
+    });
+  }
+  if (analysis.idle.length > 0) {
+    issues.push({
+      level: 'warning',
+      message: `${list(analysis.idle)} cannot change ${plural(analysis.idle.length, 'its', 'their')} length or angle: the joints already fix it, for example because the line of an actuator passes through the hinge it should turn. The force shown for ${plural(analysis.idle.length, 'it', 'them')} is not determined, and it changes the reactions shown for the joints around it.`,
+    });
+  }
+  const sharing = analysis.repeatedActuators - analysis.idle.length;
+  if (sharing > 0) {
+    issues.push({
+      level: 'warning',
+      message: `${sharing} ${plural(sharing, 'actuator or motor acts', 'actuators or motors act')} on a motion that others already control. Their combined effect is right, but how the effort is shared between them is one of several possible splits.`,
     });
   }
   base.ok = reached === base.steps.length && base.steps.every((x) => x.balanced);

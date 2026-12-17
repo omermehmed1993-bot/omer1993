@@ -13,6 +13,42 @@ const JOINT_TYPES: Option[] = [
   { value: 'fixed', label: 'Rigid (fixed)' },
 ];
 
+// Series keys that name a joint ('reaction:j1', ...) or a rod/actuator ('link:l1', ...).
+const JOINT_KEYS = ['reaction', 'moment', 'coord', 'motor'];
+const LINK_KEYS = ['link', 'length'];
+const refersTo = (key: string, prefixes: string[], id: string) => prefixes.some((p) => key === `${p}:${id}`);
+
+/**
+ * Removes what pointed at a deleted joint or rod/actuator: limits on its quantities are dropped,
+ * the goal is left without a quantity (so the panel asks for one) and the motion driver is cleared.
+ * Ids are reused for new items, so a dangling key would otherwise quietly attach to a new one.
+ */
+function forgetMember(m: Model, prefixes: string[], id: string, driverKind: 'joint' | 'link'): Model {
+  const o = m.optimization;
+  const objective = refersTo(o.objective.metric, prefixes, id) ? { ...o.objective, metric: '' } : o.objective;
+  const constraints = o.constraints.filter((c) => !refersTo(c.metric, prefixes, id));
+  const sweep = m.sweep.driver.kind === driverKind && m.sweep.driver.id === id ? { ...m.sweep, driver: { kind: driverKind, id: '' } } : m.sweep;
+  return { ...m, sweep, optimization: { ...o, objective, constraints } };
+}
+
+function removePoint(m: Model, id: string): Model {
+  return {
+    ...m,
+    points: m.points.filter((q) => q.id !== id),
+    optimization: { ...m.optimization, variables: m.optimization.variables.filter((v) => v.point !== id) },
+  };
+}
+
+function removeJoint(m: Model, id: string): Model {
+  return forgetMember({ ...m, joints: m.joints.filter((q) => q.id !== id) }, JOINT_KEYS, id, 'joint');
+}
+
+function removeLink(m: Model, id: string): Model {
+  return forgetMember({ ...m, links: m.links.filter((q) => q.id !== id) }, LINK_KEYS, id, 'link');
+}
+
+const KIND_WORD = { rod: 'Rod', actuator: 'Actuator' } as const;
+
 const needsAxis = (j: Joint) => j.type === 'revolute' || j.type === 'prismatic' || j.type === 'cylindrical';
 const canMotor = (j: Joint) => j.type === 'revolute' || j.type === 'prismatic';
 
@@ -81,7 +117,14 @@ export function ModelEditor(props: {
               Positions in the pose you draw the mechanism in, in mm. Joints, rods, actuators and loads all refer to these
               points.
             </p>
-            <table className="grid">
+            <table className="grid grid-points">
+              <colgroup>
+                <col />
+                <col className="col-num" />
+                <col className="col-num" />
+                <col className="col-num" />
+                <col className="col-icon" />
+              </colgroup>
               <thead>
                 <tr>
                   <th>Name</th>
@@ -130,7 +173,10 @@ export function ModelEditor(props: {
                     <td>
                       <RemoveButton
                         label={`Delete point ${p.name}`}
-                        onClick={() => update((m) => ({ ...m, points: m.points.filter((q) => q.id !== p.id) }))}
+                        onClick={() => {
+                          update((m) => removePoint(m, p.id));
+                          if (props.selectedPoint === p.id) props.onSelectPoint(null);
+                        }}
                       />
                     </td>
                   </tr>
@@ -158,7 +204,13 @@ export function ModelEditor(props: {
               Rigid parts. Ground is the fixed part. A body's shape is taken from the points its joints, rods and loads
               use.
             </p>
-            <table className="grid">
+            <table className="grid grid-bodies">
+              <colgroup>
+                <col />
+                <col className="col-num" />
+                <col />
+                <col className="col-icon" />
+              </colgroup>
               <thead>
                 <tr>
                   <th>Name</th>
@@ -266,7 +318,7 @@ export function ModelEditor(props: {
                       />
                       <RemoveButton
                         label={`Delete joint ${j.name}`}
-                        onClick={() => update((m) => ({ ...m, joints: m.joints.filter((q) => q.id !== j.id) }))}
+                        onClick={() => update((m) => removeJoint(m, j.id))}
                       />
                     </div>
                     <div className="field-row">
@@ -353,11 +405,16 @@ export function ModelEditor(props: {
                           { value: 'rod', label: 'Rod' },
                           { value: 'actuator', label: 'Linear actuator' },
                         ]}
-                        onChange={(v) => set({ kind: v as 'rod' | 'actuator' })}
+                        onChange={(v) => {
+                          const kind = v as 'rod' | 'actuator';
+                          // An automatic name follows the kind: "Actuator 2" becomes "Rod 2".
+                          const auto = /^(Rod|Actuator) (\d+)$/.exec(l.name.trim());
+                          set(auto ? { kind, name: `${KIND_WORD[kind]} ${auto[2]}` } : { kind });
+                        }}
                       />
                       <RemoveButton
                         label={`Delete ${l.name}`}
-                        onClick={() => update((m) => ({ ...m, links: m.links.filter((q) => q.id !== l.id) }))}
+                        onClick={() => update((m) => removeLink(m, l.id))}
                       />
                     </div>
                     <div className="field-row">
@@ -398,6 +455,13 @@ export function ModelEditor(props: {
               onClick={() =>
                 update((m) => {
                   const id = uid('l', m.links.map((l) => l.id));
+                  // Two different points (and bodies, when there is a moving one), so the new
+                  // member does not start with zero length.
+                  const ids = m.points.map((p) => p.id);
+                  const selected = props.selectedPoint && ids.includes(props.selectedPoint) ? props.selectedPoint : null;
+                  const pointB = selected ?? ids[1] ?? ids[0] ?? '';
+                  const pointA = ids.find((p) => p !== pointB) ?? pointB;
+                  const moving = m.bodies.find((b) => b.id !== GROUND)?.id ?? GROUND;
                   return {
                     ...m,
                     links: [
@@ -407,9 +471,9 @@ export function ModelEditor(props: {
                         name: `Actuator ${m.links.length + 1}`,
                         kind: 'actuator',
                         bodyA: GROUND,
-                        pointA: firstPoint,
-                        bodyB: firstMoving,
-                        pointB: props.selectedPoint ?? firstPoint,
+                        pointA,
+                        bodyB: moving,
+                        pointB,
                       },
                     ],
                   };

@@ -37,7 +37,8 @@ function stripZeros(s: string): string {
   return s.includes('.') ? s.replace(/\.?0+$/, '') : s;
 }
 function group(n: number, dec: number): string {
-  return n.toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec, useGrouping: true });
+  // Group thousands with a narrow no-break space, never a comma (a comma reads as a decimal mark on input).
+  return n.toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec, useGrouping: true }).replace(/,/g, '\u202f');
 }
 /** Format a number. `step` (axis tick spacing) fixes decimals; without it use ~3 significant digits. */
 function fmt(v: number, step?: number): string {

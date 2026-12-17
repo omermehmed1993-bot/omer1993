@@ -3,14 +3,24 @@ export function fmt(v: number): string {
   if (!Number.isFinite(v)) return '–';
   const a = Math.abs(v);
   const digits = a >= 1000 ? 0 : a >= 100 ? 1 : a >= 10 ? 2 : 3;
-  const s = v.toLocaleString('en-US', { maximumFractionDigits: digits });
+  const s = groupThousands(v.toLocaleString('en-US', { maximumFractionDigits: digits }));
   return s === '-0' ? '0' : s;
+}
+
+/** Narrow no-break space: groups thousands without a comma, which an input could read as a decimal mark. */
+export const THIN = '\u202f';
+
+/** Replace the comma thousands separator of an en-US formatted number with a narrow no-break space. */
+export function groupThousands(s: string): string {
+  return s.replace(/,/g, THIN);
 }
 
 export function percentChange(before: number, after: number): string {
   if (!Number.isFinite(before) || !Number.isFinite(after) || before === 0) return '';
   const p = ((after - before) / Math.abs(before)) * 100;
-  return `${p > 0 ? '+' : '−'}${Math.abs(p).toFixed(Math.abs(p) < 10 ? 1 : 0)}%`;
+  const a = Math.abs(p);
+  const digits = a < 10 ? 1 : 0;
+  return `${p > 0 ? '+' : '−'}${groupThousands(a.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits }))}%`;
 }
 
 export const AXIS_NAME = ['X', 'Y', 'Z'] as const;

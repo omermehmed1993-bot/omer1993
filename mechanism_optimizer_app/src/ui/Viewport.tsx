@@ -353,11 +353,10 @@ export function Viewport(props: ViewportProps): JSX.Element {
   }, [selectedPoint, view]);
 
   // ---- framing -----------------------------------------------------------------------------
-  useEffect(() => {
+  const fit = () => {
     const ctx = ctxRef.current;
     const v = viewRef.current;
-    if (!ctx || !v || lastFit.current === fitKey) return;
-    lastFit.current = fitKey;
+    if (!ctx || !v) return;
     const { center, radius } = v.bounds;
     const r = Math.max(radius, 1e-3);
     const vfov = THREE.MathUtils.degToRad(FOV);
@@ -373,6 +372,11 @@ export function Viewport(props: ViewportProps): JSX.Element {
     ctx.controls.maxDistance = v.diag * 25;
     ctx.controls.update();
     ctx.requestRender();
+  };
+  useEffect(() => {
+    if (!ctxRef.current || !viewRef.current || lastFit.current === fitKey) return;
+    lastFit.current = fitKey;
+    fit();
   }, [fitKey, view]);
 
   return (
@@ -403,6 +407,11 @@ export function Viewport(props: ViewportProps): JSX.Element {
         <div ref={hovLabelRef} style={labelStyle} />
         <div ref={selLabelRef} style={{ ...labelStyle, borderColor: 'var(--accent)', fontWeight: 600 }} />
       </div>
+      {!failed && (
+        <button type="button" className="button view-fit" onClick={fit} title="Frame the whole mechanism">
+          Fit view
+        </button>
+      )}
       {failed && (
         <div
           role="img"
