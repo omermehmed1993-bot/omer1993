@@ -1,0 +1,981 @@
+// Rigid-body kinematics and static force balance for a mechanism described
+// by hardpoints, joints, two-force links and loads.
+//
+// Each moving body has a pose (p, R). A point fixed in the body at local
+// offset s is at P = p + R s. Constraints are residuals Phi(pose) = 0; the
+// position solve drives them to zero by damped Gauss-Newton, and the static
+// balance finds multipliers lambda with  Q + J^T lambda = 0,  where Q are the
+// applied loads and J is the constraint Jacobian. The multiplier of an
+// actuator's constraint is the force (or torque) it has to supply.
+
+import {
+  GROUND,
+  type Analysis,
+  type BodyPose,
+  type Issue,
+  type Joint,
+  type Model,
+  type SeriesInfo,
+  type SweepResult,
+  type Vec3,
+} from './types';
+import {
+  add,
+  applyRotation,
+  choleskyFactor,
+  choleskySubst,
+  cross,
+  dot,
+  expMap,
+  matrixRank,
+  norm,
+  normalize,
+  perpBasis,
+  rotate,
+  scale,
+  sub,
+  wrapAngle,
+} from './math';
+
+type PrimType = 'P3' | 'PA' | 'DD' | 'DIST' | 'ANG';
+
+interface Prim {
+  type: PrimType;
+  a: number; // body index, -1 = ground
+  b: number;
+  sa: Vec3; // point on A (local)
+  sb: Vec3; // point on B (local)
+  ua: Vec3; // direction fixed in A (local)
+  vb: Vec3; // direction fixed in B (local)
+  refA: Vec3; // angle reference in A (local)
+  refB: Vec3; // angle reference in B (local)
+  target: number;
+  rows: number;
+  tag: string; // 'joint:<id>' | 'link:<id>' | 'motor:<id>' | 'drive'
+}
+
+interface LoadC {
+  body: number;
+  s: Vec3;
+  force: Vec3;
+  follow: boolean;
+}
+
+interface Measure {
+  key: string;
+  prim: Prim; // ANG, PA or DIST primitive used only to read a value
+  kind: 'angle' | 'travel' | 'length';
+}
+
+interface State {
+  p: Float64Array;
+  R: Float64Array;
+}
+
+export interface Compiled {
+  model: Model;
+  nb: number;
+  n: number; // unknowns = 6 per moving body
+  bodyIds: string[];
+  origins: Vec3[];
+  Lc: number; // characteristic length, used to balance length and angle terms
+  passive: Prim[]; // joints and rods
+  effort: Prim[]; // one per actuator or motor
+  drive: Prim | null; // driver constraint when the driver is not itself an actuator
+  driveEffort: Prim | null; // driver constraint when the driver is an actuator or motor
+  driveScale: number; // user units -> internal units
+  driveBase: number;
+  loads: LoadC[];
+  measures: Measure[];
+  series: SeriesInfo[];
+  driverLabel: string;
+  driverUnit: string;
+}
+
+const ZERO: Vec3 = [0, 0, 0];
+const DEG = Math.PI / 180;
+
+/** Point ids attached to each body (through joints, links, loads and centres of mass). */
+export function bodyPoints(model: Model): Map<string, string[]> {
+  const map = new Map<string, Set<string>>();
+  for (const b of model.bodies) map.set(b.id, new Set());
+  const put = (body: string, point: string) => map.get(body)?.add(point);
+  for (const j of model.joints) {
+    put(j.bodyA, j.point);
+    put(j.bodyB, j.point);
+  }
+  for (const l of model.links) {
+    put(l.bodyA, l.pointA);
+    put(l.bodyB, l.pointB);
+  }
+  for (const l of model.loads) put(l.body, l.point);
+  for (const b of model.bodies) if (b.com) put(b.id, b.com);
+  const out = new Map<string, string[]>();
+  for (const [k, v] of map) out.set(k, [...v]);
+  return out;
+}
+
+export function validateModel(model: Model): Issue[] {
+  const issues: Issue[] = [];
+  const err = (message: string) => issues.push({ level: 'error', message });
+  const warn = (message: string) => issues.push({ level: 'warning', message });
+  const points = new Map(model.points.map((p) => [p.id, p]));
+  const bodies = new Map(model.bodies.map((b) => [b.id, b]));
+  if (!bodies.has(GROUND)) err('The model has no fixed body.');
+  for (const p of model.points) {
+    if (!p.pos.every((v) => Number.isFinite(v))) err(`Point "${p.name}" has a coordinate that is not a number.`);
+  }
+  for (const j of model.joints) {
+    if (!bodies.has(j.bodyA) || !bodies.has(j.bodyB)) err(`Joint "${j.name}" refers to a body that does not exist.`);
+    else if (j.bodyA === j.bodyB) err(`Joint "${j.name}" connects a body to itself.`);
+    if (!points.has(j.point)) err(`Joint "${j.name}" refers to a point that does not exist.`);
+    if (j.type !== 'spherical' && j.type !== 'fixed' && !(norm(j.axis) > 1e-9)) {
+      err(`Joint "${j.name}" needs an axis that is not zero.`);
+    }
+    if (j.motor && j.type !== 'revolute' && j.type !== 'prismatic') {
+      warn(`Joint "${j.name}": only revolute and prismatic joints can be motors; the motor is ignored.`);
+    }
+  }
+  for (const l of model.links) {
+    const pa = points.get(l.pointA);
+    const pb = points.get(l.pointB);
+    if (!bodies.has(l.bodyA) || !bodies.has(l.bodyB)) err(`Link "${l.name}" refers to a body that does not exist.`);
+    else if (l.bodyA === l.bodyB) err(`Link "${l.name}" connects a body to itself.`);
+    if (!pa || !pb) err(`Link "${l.name}" refers to a point that does not exist.`);
+    else if (!(norm(sub(pa.pos, pb.pos)) > 1e-9)) err(`Link "${l.name}" has zero length.`);
+  }
+  for (const l of model.loads) {
+    if (!bodies.has(l.body)) err(`Load "${l.name}" refers to a body that does not exist.`);
+    else if (l.body === GROUND) warn(`Load "${l.name}" acts on the fixed body and has no effect.`);
+    if (!points.has(l.point)) err(`Load "${l.name}" refers to a point that does not exist.`);
+    if (!l.force.every((v) => Number.isFinite(v))) err(`Load "${l.name}" has a force that is not a number.`);
+  }
+  const attached = bodyPoints(model);
+  for (const b of model.bodies) {
+    if (b.id === GROUND) continue;
+    if (b.com && !points.has(b.com)) err(`Body "${b.name}" has a centre of mass point that does not exist.`);
+    if (!(b.mass >= 0)) err(`Body "${b.name}" has a mass that is not valid.`);
+    const used =
+      model.joints.some((j) => j.bodyA === b.id || j.bodyB === b.id) ||
+      model.links.some((l) => l.bodyA === b.id || l.bodyB === b.id);
+    if (!used) warn(`Body "${b.name}" is not connected to anything.`);
+    if (b.mass > 0 && !b.com && (attached.get(b.id)?.length ?? 0) > 0) {
+      warn(`Body "${b.name}" has mass but no centre of mass point; the middle of its points is used.`);
+    }
+  }
+  const d = model.sweep.driver;
+  if (d.kind === 'joint') {
+    const j = model.joints.find((x) => x.id === d.id);
+    if (!j) err('Choose which joint or actuator to move through its range.');
+    else if (j.type !== 'revolute' && j.type !== 'prismatic') {
+      err(`Joint "${j.name}" cannot be the driver: only revolute and prismatic joints can.`);
+    }
+  } else {
+    const l = model.links.find((x) => x.id === d.id);
+    if (!l) err('Choose which joint or actuator to move through its range.');
+    else if (l.kind !== 'actuator') err(`Link "${l.name}" is a fixed-length rod and cannot be the driver.`);
+  }
+  if (!(model.sweep.steps >= 1) || !Number.isFinite(model.sweep.from) || !Number.isFinite(model.sweep.to)) {
+    err('The range of motion needs a start, an end and at least one step.');
+  }
+  return issues;
+}
+
+function blankPrim(type: PrimType, rows: number, a: number, b: number, tag: string): Prim {
+  return { type, a, b, sa: ZERO, sb: ZERO, ua: ZERO, vb: ZERO, refA: ZERO, refB: ZERO, target: 0, rows, tag };
+}
+
+/** Builds the constraint set. Call validateModel first; this assumes no errors. */
+export function compile(model: Model): Compiled {
+  const moving = model.bodies.filter((b) => b.id !== GROUND);
+  const bodyIds = moving.map((b) => b.id);
+  const index = new Map<string, number>([[GROUND, -1]]);
+  bodyIds.forEach((id, i) => index.set(id, i));
+  const pts = new Map(model.points.map((p) => [p.id, p.pos]));
+  const P = (id: string): Vec3 => pts.get(id) as Vec3;
+
+  const attached = bodyPoints(model);
+  const origins: Vec3[] = moving.map((b) => {
+    const ids = attached.get(b.id) ?? [];
+    if (ids.length === 0) return [0, 0, 0];
+    let c: Vec3 = [0, 0, 0];
+    for (const id of ids) c = add(c, P(id));
+    return scale(c, 1 / ids.length);
+  });
+  const local = (body: number, world: Vec3): Vec3 => (body < 0 ? world : sub(world, origins[body]));
+
+  // Characteristic length: the size of the hardpoint cloud.
+  let lo: Vec3 = [Infinity, Infinity, Infinity];
+  let hi: Vec3 = [-Infinity, -Infinity, -Infinity];
+  for (const p of model.points) {
+    lo = [Math.min(lo[0], p.pos[0]), Math.min(lo[1], p.pos[1]), Math.min(lo[2], p.pos[2])];
+    hi = [Math.max(hi[0], p.pos[0]), Math.max(hi[1], p.pos[1]), Math.max(hi[2], p.pos[2])];
+  }
+  const Lc = model.points.length ? Math.max(1, norm(sub(hi, lo))) : 1;
+
+  const passive: Prim[] = [];
+  const effort: Prim[] = [];
+  const measures: Measure[] = [];
+  const series: SeriesInfo[] = [];
+
+  const jointCoordPrim = (j: Joint, tag: string): Prim => {
+    const a = index.get(j.bodyA) as number;
+    const b = index.get(j.bodyB) as number;
+    const axis = normalize(j.axis);
+    const [bx] = perpBasis(axis);
+    const p0 = P(j.point);
+    if (j.type === 'revolute') {
+      const prim = blankPrim('ANG', 1, a, b, tag);
+      prim.ua = axis;
+      prim.refA = bx;
+      prim.refB = bx;
+      return prim;
+    }
+    const prim = blankPrim('PA', 1, a, b, tag);
+    prim.sa = local(a, p0);
+    prim.sb = local(b, p0);
+    prim.ua = axis;
+    return prim;
+  };
+
+  for (const j of model.joints) {
+    const a = index.get(j.bodyA) as number;
+    const b = index.get(j.bodyB) as number;
+    const tag = `joint:${j.id}`;
+    const p0 = P(j.point);
+    const axis = j.type === 'spherical' || j.type === 'fixed' ? ([0, 0, 1] as Vec3) : normalize(j.axis);
+    const [bx, cx] = perpBasis(axis);
+    const pointPrim = (): Prim => {
+      const prim = blankPrim('P3', 3, a, b, tag);
+      prim.sa = local(a, p0);
+      prim.sb = local(b, p0);
+      return prim;
+    };
+    const onAxis = (u: Vec3): Prim => {
+      const prim = blankPrim('PA', 1, a, b, tag);
+      prim.sa = local(a, p0);
+      prim.sb = local(b, p0);
+      prim.ua = u;
+      return prim;
+    };
+    const perp = (u: Vec3, v: Vec3): Prim => {
+      const prim = blankPrim('DD', 1, a, b, tag);
+      prim.ua = u;
+      prim.vb = v;
+      return prim;
+    };
+    switch (j.type) {
+      case 'spherical':
+        passive.push(pointPrim());
+        break;
+      case 'revolute':
+        passive.push(pointPrim(), perp(axis, bx), perp(axis, cx));
+        break;
+      case 'fixed':
+        passive.push(pointPrim(), perp(axis, bx), perp(axis, cx), perp(bx, cx));
+        break;
+      case 'cylindrical':
+        passive.push(onAxis(bx), onAxis(cx), perp(axis, bx), perp(axis, cx));
+        break;
+      case 'prismatic':
+        passive.push(onAxis(bx), onAxis(cx), perp(axis, bx), perp(axis, cx), perp(bx, cx));
+        break;
+    }
+    series.push({ key: `reaction:${j.id}`, label: `${j.name} reaction force`, unit: 'N', group: 'reaction' });
+    if (j.type !== 'spherical') {
+      series.push({ key: `moment:${j.id}`, label: `${j.name} reaction moment`, unit: 'N·m', group: 'reaction' });
+    }
+    if (j.type === 'revolute' || j.type === 'prismatic') {
+      const rev = j.type === 'revolute';
+      measures.push({ key: `coord:${j.id}`, prim: jointCoordPrim(j, ''), kind: rev ? 'angle' : 'travel' });
+      series.push({
+        key: `coord:${j.id}`,
+        label: rev ? `${j.name} angle` : `${j.name} travel`,
+        unit: rev ? 'deg' : 'mm',
+        group: 'geometry',
+      });
+      if (j.motor) {
+        effort.push(jointCoordPrim(j, `motor:${j.id}`));
+        series.push({
+          key: `motor:${j.id}`,
+          label: rev ? `${j.name} motor torque` : `${j.name} motor force`,
+          unit: rev ? 'N·m' : 'N',
+          group: 'effort',
+        });
+      }
+    }
+  }
+
+  for (const l of model.links) {
+    const a = index.get(l.bodyA) as number;
+    const b = index.get(l.bodyB) as number;
+    const prim = blankPrim('DIST', 1, a, b, `link:${l.id}`);
+    prim.sa = local(a, P(l.pointA));
+    prim.sb = local(b, P(l.pointB));
+    prim.target = norm(sub(P(l.pointB), P(l.pointA)));
+    if (l.kind === 'actuator') effort.push(prim);
+    else passive.push(prim);
+    measures.push({ key: `length:${l.id}`, prim, kind: 'length' });
+    series.push({
+      key: `link:${l.id}`,
+      label: `${l.name} force`,
+      unit: 'N',
+      group: l.kind === 'actuator' ? 'effort' : 'member',
+    });
+    if (l.kind === 'actuator') {
+      series.push({ key: `length:${l.id}`, label: `${l.name} length`, unit: 'mm', group: 'geometry' });
+    }
+  }
+  // Show efforts first, then members, reactions and geometry.
+  const order = { effort: 0, member: 1, reaction: 2, geometry: 3 };
+  series.sort((x, y) => order[x.group] - order[y.group]);
+
+  // Driver.
+  let drive: Prim | null = null;
+  let driveEffort: Prim | null = null;
+  let driveScale = 1;
+  let driveBase = 0;
+  let driverLabel = '';
+  let driverUnit = '';
+  const d = model.sweep.driver;
+  if (d.kind === 'link') {
+    const l = model.links.find((x) => x.id === d.id);
+    driveEffort = effort.find((e) => e.tag === `link:${d.id}`) ?? null;
+    driveBase = driveEffort?.target ?? 0;
+    driverLabel = `${l?.name ?? ''} extension`;
+    driverUnit = 'mm';
+  } else {
+    const j = model.joints.find((x) => x.id === d.id);
+    if (j) {
+      const rev = j.type === 'revolute';
+      driveScale = rev ? DEG : 1;
+      driverLabel = rev ? `${j.name} angle` : `${j.name} travel`;
+      driverUnit = rev ? 'deg' : 'mm';
+      driveEffort = effort.find((e) => e.tag === `motor:${j.id}`) ?? null;
+      if (!driveEffort) drive = jointCoordPrim(j, 'drive');
+    }
+  }
+
+  // Loads, including weight.
+  const loads: LoadC[] = [];
+  for (const l of model.loads) {
+    const body = index.get(l.body) as number;
+    if (body < 0) continue;
+    loads.push({ body, s: local(body, P(l.point)), force: l.force, follow: !!l.follow });
+  }
+  moving.forEach((b, i) => {
+    if (b.mass > 0 && norm(model.gravity) > 0) {
+      const s = b.com ? local(i, P(b.com)) : ([0, 0, 0] as Vec3);
+      loads.push({ body: i, s, force: scale(model.gravity, b.mass), follow: false });
+    }
+  });
+
+  return {
+    model,
+    nb: moving.length,
+    n: 6 * moving.length,
+    bodyIds,
+    origins,
+    Lc,
+    passive,
+    effort,
+    drive,
+    driveEffort,
+    driveScale,
+    driveBase,
+    loads,
+    measures,
+    series,
+    driverLabel,
+    driverUnit,
+  };
+}
+
+function newState(c: Compiled): State {
+  const p = new Float64Array(3 * c.nb);
+  const R = new Float64Array(9 * c.nb);
+  for (let i = 0; i < c.nb; i++) {
+    p[3 * i] = c.origins[i][0];
+    p[3 * i + 1] = c.origins[i][1];
+    p[3 * i + 2] = c.origins[i][2];
+    R[9 * i] = 1;
+    R[9 * i + 4] = 1;
+    R[9 * i + 8] = 1;
+  }
+  return { p, R };
+}
+
+const lever = (st: State, body: number, s: Vec3): Vec3 => (body < 0 ? ZERO : rotate(st.R, 9 * body, s));
+const position = (st: State, body: number, s: Vec3, r: Vec3): Vec3 =>
+  body < 0 ? s : [st.p[3 * body] + r[0], st.p[3 * body + 1] + r[1], st.p[3 * body + 2] + r[2]];
+const direction = (st: State, body: number, u: Vec3): Vec3 => (body < 0 ? u : rotate(st.R, 9 * body, u));
+
+/** Current value of an angle primitive (rad). */
+function primAngle(st: State, prim: Prim): number {
+  const a = direction(st, prim.a, prim.ua);
+  const bA = direction(st, prim.a, prim.refA);
+  const bB = direction(st, prim.b, prim.refB);
+  return Math.atan2(dot(a, cross(bA, bB)), dot(bA, bB));
+}
+
+const totalRows = (prims: Prim[]): number => prims.reduce((s, p) => s + p.rows, 0);
+
+/**
+ * Residuals and Jacobian of a constraint list. J is m x n row-major and must
+ * be zero on entry (pass null to skip it). Rotation columns are divided by Lc
+ * and rotation rows multiplied by Lc, so all entries are comparable in size.
+ */
+function evalPrims(c: Compiled, prims: Prim[], st: State, Phi: Float64Array, J: Float64Array | null): void {
+  const n = c.n;
+  const Lc = c.Lc;
+  let row = 0;
+  const put = (r: number, body: number, sign: number, f: Vec3, t: Vec3) => {
+    if (body < 0 || !J) return;
+    const o = r * n + 6 * body;
+    J[o] += sign * f[0];
+    J[o + 1] += sign * f[1];
+    J[o + 2] += sign * f[2];
+    J[o + 3] += (sign * t[0]) / Lc;
+    J[o + 4] += (sign * t[1]) / Lc;
+    J[o + 5] += (sign * t[2]) / Lc;
+  };
+  for (const prim of prims) {
+    const { a, b } = prim;
+    switch (prim.type) {
+      case 'P3': {
+        const rA = lever(st, a, prim.sa);
+        const rB = lever(st, b, prim.sb);
+        const d = sub(position(st, b, prim.sb, rB), position(st, a, prim.sa, rA));
+        for (let k = 0; k < 3; k++) {
+          const e: Vec3 = [k === 0 ? 1 : 0, k === 1 ? 1 : 0, k === 2 ? 1 : 0];
+          Phi[row + k] = d[k];
+          put(row + k, b, 1, e, cross(rB, e));
+          put(row + k, a, -1, e, cross(rA, e));
+        }
+        break;
+      }
+      case 'PA': {
+        const rA = lever(st, a, prim.sa);
+        const rB = lever(st, b, prim.sb);
+        const d = sub(position(st, b, prim.sb, rB), position(st, a, prim.sa, rA));
+        const u = direction(st, a, prim.ua);
+        Phi[row] = dot(u, d) - prim.target;
+        put(row, b, 1, u, cross(rB, u));
+        put(row, a, 1, scale(u, -1), sub(cross(u, d), cross(rA, u)));
+        break;
+      }
+      case 'DD': {
+        const u = direction(st, a, prim.ua);
+        const v = direction(st, b, prim.vb);
+        Phi[row] = Lc * dot(u, v);
+        put(row, a, Lc, ZERO, cross(u, v));
+        put(row, b, Lc, ZERO, cross(v, u));
+        break;
+      }
+      case 'DIST': {
+        const rA = lever(st, a, prim.sa);
+        const rB = lever(st, b, prim.sb);
+        const d = sub(position(st, b, prim.sb, rB), position(st, a, prim.sa, rA));
+        const len = norm(d);
+        const dh: Vec3 = len > 1e-12 ? scale(d, 1 / len) : [1, 0, 0];
+        Phi[row] = len - prim.target;
+        put(row, b, 1, dh, cross(rB, dh));
+        put(row, a, -1, dh, cross(rA, dh));
+        break;
+      }
+      case 'ANG': {
+        // angle = atan2(y, x) with y = ax . (bA x bB), x = bA . bB
+        const ax = direction(st, a, prim.ua);
+        const bA = direction(st, a, prim.refA);
+        const bB = direction(st, b, prim.refB);
+        const n = cross(bA, bB);
+        const x = dot(bA, bB);
+        const y = dot(ax, n);
+        Phi[row] = Lc * wrapAngle(Math.atan2(y, x) - prim.target);
+        const dyA = add(cross(ax, n), sub(scale(bB, dot(ax, bA)), scale(ax, x)));
+        const dyB = sub(scale(ax, x), scale(bA, dot(ax, bB)));
+        const k = Lc / (x * x + y * y || 1);
+        put(row, a, k, ZERO, sub(scale(dyA, x), scale(n, y)));
+        put(row, b, k, ZERO, add(scale(dyB, x), scale(n, y)));
+        break;
+      }
+    }
+    row += prim.rows;
+  }
+}
+
+function jacobianRank(c: Compiled, prims: Prim[], st: State): number {
+  const m = totalRows(prims);
+  if (m === 0 || c.n === 0) return 0;
+  const Phi = new Float64Array(m);
+  const J = new Float64Array(m * c.n);
+  evalPrims(c, prims, st, Phi, J);
+  return matrixRank(J, m, c.n);
+}
+
+/** Degrees of freedom and which actuator follows the driver, at the design configuration. */
+export function analyze(c: Compiled): { analysis: Analysis; followerPrim: Prim | null; issue: Issue | null } {
+  const st = newState(c);
+  const rPassive = jacobianRank(c, c.passive, st);
+  const locked = [...c.passive, ...c.effort];
+  const rLocked = jacobianRank(c, locked, st);
+  let followerPrim: Prim | null = null;
+  let issue: Issue | null = null;
+  if (c.drive) {
+    const rWith = jacobianRank(c, [...locked, c.drive], st);
+    if (rWith === rLocked) {
+      // The driver cannot move while every actuator holds: one has to follow it.
+      for (const e of c.effort) {
+        const rest = [...c.passive, ...c.effort.filter((x) => x !== e)];
+        if (jacobianRank(c, [...rest, c.drive], st) > jacobianRank(c, rest, st)) {
+          followerPrim = e;
+          break;
+        }
+      }
+      if (!followerPrim) {
+        issue = {
+          level: 'error',
+          message: `${c.driverLabel} cannot change: the joints and rods already hold it fixed.`,
+        };
+      }
+    }
+  }
+  const follower = followerPrim ? followerPrim.tag.slice(followerPrim.tag.indexOf(':') + 1) : null;
+  return {
+    analysis: {
+      dof: c.n - rPassive,
+      dofLocked: c.n - rLocked,
+      redundant: totalRows(c.passive) - rPassive,
+      follower,
+    },
+    followerPrim,
+    issue,
+  };
+}
+
+interface Work {
+  m: number;
+  Phi: Float64Array;
+  Phi2: Float64Array;
+  J: Float64Array;
+  H: Float64Array;
+  A: Float64Array;
+  g: Float64Array;
+  step: Float64Array;
+  trial: State;
+}
+
+function makeWork(c: Compiled, prims: Prim[]): Work {
+  const m = totalRows(prims);
+  return {
+    m,
+    Phi: new Float64Array(m),
+    Phi2: new Float64Array(m),
+    J: new Float64Array(m * c.n),
+    H: new Float64Array(c.n * c.n),
+    A: new Float64Array(c.n * c.n),
+    g: new Float64Array(c.n),
+    step: new Float64Array(c.n),
+    trial: { p: new Float64Array(3 * c.nb), R: new Float64Array(9 * c.nb) },
+  };
+}
+
+const sumSq = (v: Float64Array): number => {
+  let s = 0;
+  for (let i = 0; i < v.length; i++) s += v[i] * v[i];
+  return s;
+};
+const maxAbs = (v: Float64Array): number => {
+  let s = 0;
+  for (let i = 0; i < v.length; i++) s = Math.max(s, Math.abs(v[i]));
+  return s;
+};
+
+/** Moves the state so the constraints hold (Levenberg-Marquardt). Returns false if they cannot be met. */
+function solvePose(c: Compiled, prims: Prim[], st: State, w: Work): boolean {
+  const n = c.n;
+  const m = w.m;
+  if (n === 0) return true;
+  const tol = 1e-9 * c.Lc;
+  let mu = 1e-10;
+  for (let iter = 0; iter < 80; iter++) {
+    w.J.fill(0);
+    evalPrims(c, prims, st, w.Phi, w.J);
+    if (maxAbs(w.Phi) < tol) return true;
+    const err = sumSq(w.Phi);
+    // H = J^T J, g = J^T Phi
+    w.H.fill(0);
+    w.g.fill(0);
+    for (let r = 0; r < m; r++) {
+      const o = r * n;
+      const phi = w.Phi[r];
+      for (let i = 0; i < n; i++) {
+        const ji = w.J[o + i];
+        if (ji === 0) continue;
+        w.g[i] += ji * phi;
+        for (let k = 0; k <= i; k++) w.H[i * n + k] += ji * w.J[o + k];
+      }
+    }
+    let maxDiag = 0;
+    for (let i = 0; i < n; i++) maxDiag = Math.max(maxDiag, w.H[i * n + i]);
+    if (maxDiag === 0) return false;
+    let accepted = false;
+    while (mu < 1e8) {
+      for (let i = 0; i < n; i++) {
+        for (let k = 0; k <= i; k++) w.A[i * n + k] = w.H[i * n + k];
+        w.A[i * n + i] += mu * maxDiag;
+        w.step[i] = -w.g[i];
+      }
+      if (!choleskyFactor(w.A, n)) {
+        mu *= 10;
+        continue;
+      }
+      choleskySubst(w.A, w.step, n);
+      // Keep each step to a moderate rotation and translation.
+      let big = 0;
+      for (let i = 0; i < c.nb; i++) {
+        const o = 6 * i;
+        big = Math.max(big, Math.hypot(w.step[o], w.step[o + 1], w.step[o + 2]) / (0.5 * c.Lc));
+        big = Math.max(big, Math.hypot(w.step[o + 3], w.step[o + 4], w.step[o + 5]) / c.Lc / 0.4);
+      }
+      const k = big > 1 ? 1 / big : 1;
+      w.trial.p.set(st.p);
+      w.trial.R.set(st.R);
+      for (let i = 0; i < c.nb; i++) {
+        const o = 6 * i;
+        w.trial.p[3 * i] += k * w.step[o];
+        w.trial.p[3 * i + 1] += k * w.step[o + 1];
+        w.trial.p[3 * i + 2] += k * w.step[o + 2];
+        const rot: Vec3 = [(k * w.step[o + 3]) / c.Lc, (k * w.step[o + 4]) / c.Lc, (k * w.step[o + 5]) / c.Lc];
+        applyRotation(w.trial.R, 9 * i, expMap(rot));
+      }
+      evalPrims(c, prims, w.trial, w.Phi2, null);
+      if (sumSq(w.Phi2) < err) {
+        st.p.set(w.trial.p);
+        st.R.set(w.trial.R);
+        mu = Math.max(mu / 4, 1e-10);
+        accepted = true;
+        break;
+      }
+      mu *= 10;
+    }
+    if (!accepted) return false;
+  }
+  w.J.fill(0);
+  evalPrims(c, prims, st, w.Phi, null);
+  return maxAbs(w.Phi) < 1e-6 * c.Lc;
+}
+
+interface StaticsWork {
+  m: number;
+  Phi: Float64Array;
+  J: Float64Array;
+  A: Float64Array;
+  lam: Float64Array;
+  rhs: Float64Array;
+  Q: Float64Array;
+  res: Float64Array;
+}
+
+function makeStaticsWork(c: Compiled, prims: Prim[]): StaticsWork {
+  const m = totalRows(prims);
+  return {
+    m,
+    Phi: new Float64Array(m),
+    J: new Float64Array(m * c.n),
+    A: new Float64Array(m * m),
+    lam: new Float64Array(m),
+    rhs: new Float64Array(m),
+    Q: new Float64Array(c.n),
+    res: new Float64Array(c.n),
+  };
+}
+
+/** Solves Q + J^T lambda = 0 in the least-squares sense. Returns whether the loads are balanced. */
+function solveStatics(c: Compiled, prims: Prim[], st: State, w: StaticsWork): boolean {
+  const n = c.n;
+  const m = w.m;
+  w.Q.fill(0);
+  for (const l of c.loads) {
+    const F = l.follow ? rotate(st.R, 9 * l.body, l.force) : l.force;
+    const r = rotate(st.R, 9 * l.body, l.s);
+    const t = cross(r, F);
+    const o = 6 * l.body;
+    w.Q[o] += F[0];
+    w.Q[o + 1] += F[1];
+    w.Q[o + 2] += F[2];
+    w.Q[o + 3] += t[0] / c.Lc;
+    w.Q[o + 4] += t[1] / c.Lc;
+    w.Q[o + 5] += t[2] / c.Lc;
+  }
+  w.lam.fill(0);
+  const qMax = maxAbs(w.Q);
+  if (qMax === 0) return true;
+  if (m === 0) return false;
+  w.J.fill(0);
+  evalPrims(c, prims, st, w.Phi, w.J);
+  // A = J J^T (+ a tiny shift so repeated constraints do not break the factorisation)
+  let maxDiag = 0;
+  for (let i = 0; i < m; i++) {
+    for (let k = 0; k <= i; k++) {
+      let s = 0;
+      for (let col = 0; col < n; col++) s += w.J[i * n + col] * w.J[k * n + col];
+      w.A[i * m + k] = s;
+    }
+    maxDiag = Math.max(maxDiag, w.A[i * m + i]);
+  }
+  let shift = 1e-12 * maxDiag;
+  const A0 = w.A.slice();
+  for (;;) {
+    w.A.set(A0);
+    for (let i = 0; i < m; i++) w.A[i * m + i] += shift;
+    if (choleskyFactor(w.A, m)) break;
+    shift *= 100;
+    if (shift > maxDiag) return false;
+  }
+  w.res.set(w.Q);
+  // Two passes: the second removes the small error the shift introduces.
+  for (let pass = 0; pass < 3; pass++) {
+    for (let i = 0; i < m; i++) {
+      let s = 0;
+      for (let col = 0; col < n; col++) s += w.J[i * n + col] * w.res[col];
+      w.rhs[i] = -s;
+    }
+    choleskySubst(w.A, w.rhs, m);
+    for (let i = 0; i < m; i++) w.lam[i] += w.rhs[i];
+    w.res.set(w.Q);
+    for (let i = 0; i < m; i++) {
+      const li = w.lam[i];
+      if (li === 0) continue;
+      for (let col = 0; col < n; col++) w.res[col] += w.J[i * n + col] * li;
+    }
+  }
+  return maxAbs(w.res) <= 1e-6 * qMax;
+}
+
+function readValues(c: Compiled, prims: Prim[], st: State, lam: Float64Array, out: Record<string, number>): void {
+  const force = new Map<string, Vec3>();
+  const moment = new Map<string, Vec3>();
+  let row = 0;
+  for (const prim of prims) {
+    const colon = prim.tag.indexOf(':');
+    const kind = prim.tag.slice(0, colon);
+    const id = prim.tag.slice(colon + 1);
+    if (kind === 'link') {
+      out[`link:${id}`] = lam[row];
+    } else if (kind === 'motor') {
+      out[`motor:${id}`] = prim.type === 'ANG' ? (lam[row] * c.Lc) / 1000 : lam[row];
+    } else if (kind === 'joint') {
+      let F = force.get(id) ?? ZERO;
+      let M = moment.get(id) ?? ZERO;
+      if (prim.type === 'P3') F = add(F, [lam[row], lam[row + 1], lam[row + 2]]);
+      else if (prim.type === 'PA') F = add(F, scale(direction(st, prim.a, prim.ua), lam[row]));
+      else if (prim.type === 'DD') {
+        const u = direction(st, prim.a, prim.ua);
+        const v = direction(st, prim.b, prim.vb);
+        M = add(M, scale(cross(v, u), lam[row] * c.Lc));
+      }
+      force.set(id, F);
+      moment.set(id, M);
+    }
+    row += prim.rows;
+  }
+  for (const [id, F] of force) out[`reaction:${id}`] = norm(F);
+  for (const [id, M] of moment) out[`moment:${id}`] = norm(M) / 1000;
+}
+
+function readMeasures(c: Compiled, st: State, prev: Record<string, number> | null, out: Record<string, number>): void {
+  for (const ms of c.measures) {
+    const prim = ms.prim;
+    if (ms.kind === 'angle') {
+      let deg = primAngle(st, prim) / DEG;
+      const before = prev?.[ms.key];
+      if (before !== undefined && Number.isFinite(before)) deg += 360 * Math.round((before - deg) / 360);
+      out[ms.key] = deg;
+    } else {
+      const rA = lever(st, prim.a, prim.sa);
+      const rB = lever(st, prim.b, prim.sb);
+      const d = sub(position(st, prim.b, prim.sb, rB), position(st, prim.a, prim.sa, rA));
+      out[ms.key] = ms.kind === 'length' ? norm(d) : dot(direction(st, prim.a, prim.ua), d);
+    }
+  }
+}
+
+function snapshot(c: Compiled, st: State): BodyPose[] {
+  const poses: BodyPose[] = [];
+  for (let i = 0; i < c.nb; i++) {
+    poses.push({
+      p: [st.p[3 * i], st.p[3 * i + 1], st.p[3 * i + 2]],
+      R: Array.from(st.R.subarray(9 * i, 9 * i + 9)),
+    });
+  }
+  return poses;
+}
+
+function emptyResult(issues: Issue[]): SweepResult {
+  return {
+    ok: false,
+    issues,
+    analysis: null,
+    series: [],
+    steps: [],
+    bodyIds: [],
+    origins: [],
+    driverLabel: '',
+    driverUnit: '',
+  };
+}
+
+/** Moves the driver through its range and balances the loads at every step. */
+export function runSweep(model: Model): SweepResult {
+  const issues = validateModel(model);
+  if (issues.some((i) => i.level === 'error')) return emptyResult(issues);
+  const c = compile(model);
+  const { analysis, followerPrim, issue } = analyze(c);
+  if (issue) issues.push(issue);
+  const base: SweepResult = {
+    ok: false,
+    issues,
+    analysis,
+    series: c.series,
+    steps: [],
+    bodyIds: c.bodyIds,
+    origins: c.origins,
+    driverLabel: c.driverLabel,
+    driverUnit: c.driverUnit,
+  };
+  if (issue) return base;
+
+  const kin: Prim[] = [...c.passive, ...c.effort.filter((e) => e !== followerPrim)];
+  if (c.drive) kin.push(c.drive);
+  const stat: Prim[] = [...c.passive, ...c.effort];
+  const drivePrim = c.drive ?? c.driveEffort;
+  const setDriver = (s: number) => {
+    if (drivePrim) drivePrim.target = c.driveBase + s * c.driveScale;
+  };
+
+  const st = newState(c);
+  const good = newState(c);
+  const kw = makeWork(c, kin);
+  const sw = makeStaticsWork(c, stat);
+
+  const { from, to } = model.sweep;
+  const steps = Math.max(1, Math.round(model.sweep.steps));
+  const ds = (to - from) / steps;
+
+  // Walk from the design configuration (driver = 0) to the start of the range.
+  let alive = true;
+  if (from !== 0) {
+    const stride = Math.abs(ds) > 0 ? Math.abs(ds) : Math.abs(from) / 10;
+    const pre = Math.max(1, Math.ceil(Math.abs(from) / stride));
+    for (let k = 1; k <= pre && alive; k++) {
+      setDriver((from * k) / pre);
+      alive = solvePose(c, kin, st, kw);
+    }
+  }
+  good.p.set(st.p);
+  good.R.set(st.R);
+
+  let prev: Record<string, number> | null = null;
+  for (let k = 0; k <= steps; k++) {
+    const s = from + ds * k;
+    const values: Record<string, number> = {};
+    let ok = alive;
+    if (ok) {
+      setDriver(s);
+      ok = solvePose(c, kin, st, kw);
+      if (ok) {
+        good.p.set(st.p);
+        good.R.set(st.R);
+      } else {
+        st.p.set(good.p);
+        st.R.set(good.R);
+      }
+    }
+    let balanced = false;
+    if (ok) {
+      balanced = solveStatics(c, stat, st, sw);
+      readValues(c, stat, st, sw.lam, values);
+      readMeasures(c, st, prev, values);
+      prev = values;
+    } else {
+      for (const info of c.series) values[info.key] = NaN;
+    }
+    base.steps.push({ s, ok, balanced, values, poses: snapshot(c, good) });
+  }
+  setDriver(0);
+
+  const reached = base.steps.filter((x) => x.ok).length;
+  if (reached < base.steps.length) {
+    issues.push({
+      level: 'warning',
+      message:
+        reached === 0
+          ? 'The mechanism cannot reach any position in the range of motion.'
+          : `The mechanism reaches only ${reached} of ${base.steps.length} positions in the range of motion.`,
+    });
+  }
+  if (base.steps.some((x) => x.ok && !x.balanced)) {
+    issues.push({
+      level: 'warning',
+      message:
+        'The loads are not held in every position: a part is free to move under load. Add an actuator, a motor or a joint that holds it.',
+    });
+  }
+  if (analysis.redundant > 0) {
+    issues.push({
+      level: 'warning',
+      message: `${analysis.redundant} constraint${analysis.redundant === 1 ? '' : 's'} repeat what other joints already enforce. Actuator forces are still exact; the split of reaction forces between those joints is one of several possible.`,
+    });
+  }
+  base.ok = reached === base.steps.length && base.steps.every((x) => x.balanced);
+  return base;
+}
+
+/** World position, at a step of a sweep, of a design-configuration point carried by a body. */
+export function pointAt(res: SweepResult, stepIndex: number, bodyId: string, designPos: Vec3): Vec3 {
+  const i = res.bodyIds.indexOf(bodyId);
+  if (i < 0 || !res.steps[stepIndex]) return designPos;
+  const pose = res.steps[stepIndex].poses[i];
+  return add(pose.p, rotate(pose.R, 0, sub(designPos, res.origins[i])));
+}
+
+// Exposed for tests: residuals and analytic Jacobian of the constraint set at
+// the pose reached by applying the twist x0 to the design configuration. The
+// residual also takes a further small twist dx, so the Jacobian can be checked
+// by finite differences.
+export function debugConstraints(model: Model): {
+  n: number;
+  m: number;
+  residual: (x0: Float64Array, dx: Float64Array) => Float64Array;
+  jacobian: (x0: Float64Array) => Float64Array;
+} {
+  const c = compile(model);
+  const prims = [...c.passive, ...c.effort];
+  if (c.drive) prims.push(c.drive);
+  const m = totalRows(prims);
+  const twist = (st: State, x: Float64Array) => {
+    for (let i = 0; i < c.nb; i++) {
+      st.p[3 * i] += x[6 * i];
+      st.p[3 * i + 1] += x[6 * i + 1];
+      st.p[3 * i + 2] += x[6 * i + 2];
+      applyRotation(st.R, 9 * i, expMap([x[6 * i + 3] / c.Lc, x[6 * i + 4] / c.Lc, x[6 * i + 5] / c.Lc]));
+    }
+    return st;
+  };
+  return {
+    n: c.n,
+    m,
+    residual: (x0, dx) => {
+      const Phi = new Float64Array(m);
+      evalPrims(c, prims, twist(twist(newState(c), x0), dx), Phi, null);
+      return Phi;
+    },
+    jacobian: (x0) => {
+      const Phi = new Float64Array(m);
+      const J = new Float64Array(m * c.n);
+      evalPrims(c, prims, twist(newState(c), x0), Phi, J);
+      return J;
+    },
+  };
+}
