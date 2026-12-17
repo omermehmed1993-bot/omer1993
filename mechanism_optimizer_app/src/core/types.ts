@@ -27,11 +27,13 @@ export interface Body {
    */
   bars?: [string, string][];
   /**
-   * Moments of inertia about the centre of mass, kg·m², about the world X, Y
-   * and Z directions in the drawn position. Absent: estimated from the part's
-   * bars. Used only when the motion has a duration.
+   * Inertia about the centre of mass, kg·m², in the world directions of the
+   * drawn position: [Ixx, Iyy, Izz], or [Ixx, Iyy, Izz, Ixy, Ixz, Iyz] with
+   * the off-diagonal entries of the inertia matrix (Ixy = -sum of m x y, and
+   * so on). Absent: estimated from the part's bars. Used only when the motion
+   * has a duration.
    */
-  inertia?: Vec3;
+  inertia?: number[];
 }
 
 export type JointType = 'revolute' | 'spherical' | 'prismatic' | 'cylindrical' | 'fixed';

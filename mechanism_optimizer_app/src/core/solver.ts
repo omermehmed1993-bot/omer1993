@@ -9,7 +9,7 @@
 // actuator's constraint is the force (or torque) it has to supply.
 
 import { addClearance } from './clearance';
-import { effortRate, frictionLoss, frictionOf, inertialLoadAt, massProps, rateAt, refined, type MassProps, type Neighbours } from './dynamics';
+import { effortRate, frictionLoss, frictionOf, inertiaIsUsable, inertialLoadAt, massProps, rateAt, refined, type MassProps, type Neighbours } from './dynamics';
 import {
   GROUND,
   type Analysis,
@@ -189,8 +189,8 @@ export function validateModel(model: Model): Issue[] {
     }
   }
   for (const b of model.bodies) {
-    if (b.inertia !== undefined && !(b.inertia.length === 3 && b.inertia.every((v) => Number.isFinite(v) && v >= 0))) {
-      err(`Part "${b.name}": the three moments of inertia must be numbers of zero or more.`);
+    if (b.inertia !== undefined && !inertiaIsUsable(b.inertia)) {
+      err(`Part "${b.name}": the moments of inertia must be numbers of zero or more, and an off-diagonal entry cannot be larger than its two moments allow. Correct them, or clear them to use the estimate.`);
     }
   }
   const badRadius = (r: number | undefined) => r !== undefined && !(Number.isFinite(r) && r >= 0);

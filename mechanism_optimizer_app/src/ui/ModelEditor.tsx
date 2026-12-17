@@ -104,7 +104,7 @@ function FrictionRow(props: { name: string; friction: Friction | undefined; radi
  * Moments of inertia of a part about its centre of mass. Empty fields show the estimate that is used;
  * entering one value keeps the estimate for the other two, clearing one goes back to the estimate.
  */
-function InertiaRow(props: { model: Model; body: Body; onChange: (inertia: Vec3 | undefined) => void }) {
+function InertiaRow(props: { model: Model; body: Body; onChange: (inertia: number[] | undefined) => void }) {
   const { model, body } = props;
   const est = massProps(model, { ...body, inertia: undefined });
   const guess: Vec3 = est ? [est.inertia[0], est.inertia[4], est.inertia[8]] : [0, 0, 0];
@@ -123,7 +123,8 @@ function InertiaRow(props: { model: Model; body: Body; onChange: (inertia: Vec3 
           value={body.inertia?.[i]}
           onChange={(v) => {
             if (v === undefined) return props.onChange(undefined);
-            const next = (body.inertia ?? (guess.map(tidy) as Vec3)).slice() as Vec3;
+            // editing a moment by hand keeps the other two and drops any off-diagonal entries that came with a shape
+            const next = (body.inertia ?? guess.map(tidy)).slice(0, 3);
             next[i] = v;
             props.onChange(next);
           }}

@@ -57,6 +57,21 @@ export function rotationBetween(A: ArrayLike<number>, B: ArrayLike<number>): Vec
   return [v[0] * k, v[1] * k, v[2] * k];
 }
 
+/**
+ * Whether an entered inertia can be used: three moments of zero or more, with
+ * or without the three off-diagonal entries, each of which can be no larger
+ * than the root of the product of its two moments. A flat mechanism needs
+ * only the moment about the direction its hinges point in, so moments left at
+ * zero are accepted.
+ */
+export function inertiaIsUsable(inertia: number[] | undefined): inertia is number[] {
+  if (!inertia || (inertia.length !== 3 && inertia.length !== 6) || !inertia.every((v) => Number.isFinite(v))) return false;
+  const [x, y, z, xy = 0, xz = 0, yz = 0] = inertia;
+  if (x < 0 || y < 0 || z < 0) return false;
+  const ok = (off: number, a: number, b: number) => off * off <= a * b * (1 + 1e-9) + 1e-300;
+  return ok(xy, x, y) && ok(xz, x, z) && ok(yz, y, z);
+}
+
 /** Mass properties of a part as the inertial loads need them. */
 export interface MassProps {
   mass: number; // kg
@@ -78,9 +93,9 @@ export function massProps(model: Model, body: Body, middle?: Vec3): MassProps | 
   // without a chosen centre of mass the weight acts at the middle of the part's points, and so does its inertia
   const com = body.com ? pos.get(body.com) : middle;
   if (!com) return null;
-  if (body.inertia && body.inertia.length === 3 && body.inertia.every((v) => Number.isFinite(v) && v >= 0)) {
-    const [x, y, z] = body.inertia;
-    return { mass: body.mass, com, inertia: [x, 0, 0, 0, y, 0, 0, 0, z], estimated: false };
+  if (inertiaIsUsable(body.inertia)) {
+    const [x, y, z, xy = 0, xz = 0, yz = 0] = body.inertia;
+    return { mass: body.mass, com, inertia: [x, xy, xz, xy, y, yz, xz, yz, z], estimated: false };
   }
   const I = [0, 0, 0, 0, 0, 0, 0, 0, 0];
   {
