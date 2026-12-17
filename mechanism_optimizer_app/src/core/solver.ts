@@ -18,6 +18,7 @@ import {
   type SeriesInfo,
   type SweepResult,
   type Vec3,
+  type Wrench,
 } from './types';
 import {
   add,
@@ -28,6 +29,7 @@ import {
   dot,
   expMap,
   matrixRank,
+  rankByElimination,
   norm,
   normalize,
   perpBasis,
@@ -510,45 +512,61 @@ function jacobianRank(c: Compiled, prims: Prim[], st: State): number {
   const Phi = new Float64Array(m);
   const J = new Float64Array(m * c.n);
   evalPrims(c, prims, st, Phi, J);
-  return matrixRank(J, m, c.n);
+  return rankByElimination(J, m, c.n);
 }
 
-/** Degrees of freedom and which actuator follows the driver, at the design configuration. */
-export function analyze(c: Compiled): { analysis: Analysis; followerPrim: Prim | null; issue: Issue | null } {
+const tagId = (prim: Prim): string => prim.tag.slice(prim.tag.indexOf(':') + 1);
+
+/**
+ * Freedoms of motion, and which actuators hold position during the sweep, at
+ * the design configuration.
+ *
+ * The driver prescribes one motion. Every other actuator and motor holds its
+ * position if it can; one whose position is already decided by the driver and
+ * the ones held so far has to move with them instead (a "follower"): it still
+ * carries force, but it does not constrain the motion.
+ */
+export function analyze(c: Compiled): { analysis: Analysis; kin: Prim[]; issue: Issue | null } {
   const st = newState(c);
   const rPassive = jacobianRank(c, c.passive, st);
-  const locked = [...c.passive, ...c.effort];
-  const rLocked = jacobianRank(c, locked, st);
-  let followerPrim: Prim | null = null;
+  const rLocked = jacobianRank(c, [...c.passive, ...c.effort], st);
+  const driver = c.drive ?? c.driveEffort;
+  const followers: string[] = [];
   let issue: Issue | null = null;
-  if (c.drive) {
-    const rWith = jacobianRank(c, [...locked, c.drive], st);
-    if (rWith === rLocked) {
-      // The driver cannot move while every actuator holds: one has to follow it.
-      for (const e of c.effort) {
-        const rest = [...c.passive, ...c.effort.filter((x) => x !== e)];
-        if (jacobianRank(c, [...rest, c.drive], st) > jacobianRank(c, rest, st)) {
-          followerPrim = e;
-          break;
-        }
-      }
-      if (!followerPrim) {
-        issue = {
-          level: 'error',
-          message: `${c.driverLabel} cannot change: the joints and rods already hold it fixed.`,
-        };
+  const kin: Prim[] = [...c.passive];
+  let rKin = rPassive;
+  if (driver) {
+    kin.push(driver);
+    rKin = jacobianRank(c, kin, st);
+    if (rKin === rPassive) {
+      issue = {
+        level: 'error',
+        message: `${c.driverLabel} cannot change: the joints and rods already hold it fixed.`,
+      };
+    }
+  }
+  if (!issue) {
+    for (const e of c.effort) {
+      if (e === driver) continue;
+      const r = jacobianRank(c, [...kin, e], st);
+      if (r > rKin) {
+        kin.push(e);
+        rKin = r;
+      } else {
+        followers.push(tagId(e));
       }
     }
   }
-  const follower = followerPrim ? followerPrim.tag.slice(followerPrim.tag.indexOf(':') + 1) : null;
   return {
     analysis: {
       dof: c.n - rPassive,
       dofLocked: c.n - rLocked,
       redundant: totalRows(c.passive) - rPassive,
-      follower,
+      followers,
+      free: c.n - rKin,
+      repeatedActuators: c.effort.length - (rLocked - rPassive),
     },
-    followerPrim,
+    kin,
     issue,
   };
 }
@@ -562,6 +580,7 @@ interface Work {
   A: Float64Array;
   g: Float64Array;
   step: Float64Array;
+  nz: Int32Array;
   trial: State;
 }
 
@@ -576,6 +595,7 @@ function makeWork(c: Compiled, prims: Prim[]): Work {
     A: new Float64Array(c.n * c.n),
     g: new Float64Array(c.n),
     step: new Float64Array(c.n),
+    nz: new Int32Array(c.n),
     trial: { p: new Float64Array(3 * c.nb), R: new Float64Array(9 * c.nb) },
   };
 }
@@ -596,7 +616,8 @@ function solvePose(c: Compiled, prims: Prim[], st: State, w: Work): boolean {
   const n = c.n;
   const m = w.m;
   if (n === 0) return true;
-  const tol = 1e-9 * c.Lc;
+  const tol = 1e-12 * c.Lc; // joint errors add up along a chain of parts, so each one is solved tightly
+  const loose = 1e-7 * c.Lc; // accepted when rounding stops further progress
   let mu = 1e-10;
   for (let iter = 0; iter < 80; iter++) {
     w.J.fill(0);
@@ -606,14 +627,17 @@ function solvePose(c: Compiled, prims: Prim[], st: State, w: Work): boolean {
     // H = J^T J, g = J^T Phi
     w.H.fill(0);
     w.g.fill(0);
+    // Each constraint row touches at most two bodies, so only its non-zero columns are combined.
     for (let r = 0; r < m; r++) {
       const o = r * n;
       const phi = w.Phi[r];
-      for (let i = 0; i < n; i++) {
+      let cnt = 0;
+      for (let i = 0; i < n; i++) if (w.J[o + i] !== 0) w.nz[cnt++] = i;
+      for (let x = 0; x < cnt; x++) {
+        const i = w.nz[x];
         const ji = w.J[o + i];
-        if (ji === 0) continue;
         w.g[i] += ji * phi;
-        for (let k = 0; k <= i; k++) w.H[i * n + k] += ji * w.J[o + k];
+        for (let y = 0; y <= x; y++) w.H[i * n + w.nz[y]] += ji * w.J[o + w.nz[y]];
       }
     }
     let maxDiag = 0;
@@ -659,11 +683,10 @@ function solvePose(c: Compiled, prims: Prim[], st: State, w: Work): boolean {
       }
       mu *= 10;
     }
-    if (!accepted) return false;
+    if (!accepted) return maxAbs(w.Phi) < loose;
   }
-  w.J.fill(0);
   evalPrims(c, prims, st, w.Phi, null);
-  return maxAbs(w.Phi) < 1e-6 * c.Lc;
+  return maxAbs(w.Phi) < loose;
 }
 
 interface StaticsWork {
@@ -671,10 +694,14 @@ interface StaticsWork {
   Phi: Float64Array;
   J: Float64Array;
   A: Float64Array;
+  A0: Float64Array;
   lam: Float64Array;
   rhs: Float64Array;
   Q: Float64Array;
   res: Float64Array;
+  nzStart: Int32Array; // non-zero columns of each Jacobian row
+  nzCol: Int32Array;
+  lastLeft: number;
 }
 
 function makeStaticsWork(c: Compiled, prims: Prim[]): StaticsWork {
@@ -684,14 +711,26 @@ function makeStaticsWork(c: Compiled, prims: Prim[]): StaticsWork {
     Phi: new Float64Array(m),
     J: new Float64Array(m * c.n),
     A: new Float64Array(m * m),
+    A0: new Float64Array(m * m),
     lam: new Float64Array(m),
     rhs: new Float64Array(m),
     Q: new Float64Array(c.n),
     res: new Float64Array(c.n),
+    nzStart: new Int32Array(m + 1),
+    nzCol: new Int32Array(m * 12), // a constraint row touches two bodies at most
+    lastLeft: Infinity,
   };
 }
 
-/** Solves Q + J^T lambda = 0 in the least-squares sense. Returns whether the loads are balanced. */
+/**
+ * Solves Q + J^T lambda = 0 for the constraint forces lambda, in the
+ * least-squares sense, and returns whether the loads are balanced.
+ *
+ * The normal equations (J J^T) lambda = -J Q are singular when constraints
+ * repeat each other, so a small shift is added and the solution is refined
+ * until the balance is met. The shift is large enough that rounding errors
+ * are not blown up along the repeated constraints.
+ */
 function solveStatics(c: Compiled, prims: Prim[], st: State, w: StaticsWork): boolean {
   const n = c.n;
   const m = w.m;
@@ -714,31 +753,36 @@ function solveStatics(c: Compiled, prims: Prim[], st: State, w: StaticsWork): bo
   if (m === 0) return false;
   w.J.fill(0);
   evalPrims(c, prims, st, w.Phi, w.J);
-  // A = J J^T (+ a tiny shift so repeated constraints do not break the factorisation)
+  let cnt = 0;
+  for (let i = 0; i < m; i++) {
+    w.nzStart[i] = cnt;
+    for (let col = 0; col < n; col++) if (w.J[i * n + col] !== 0) w.nzCol[cnt++] = col;
+  }
+  w.nzStart[m] = cnt;
   let maxDiag = 0;
   for (let i = 0; i < m; i++) {
     for (let k = 0; k <= i; k++) {
       let s = 0;
-      for (let col = 0; col < n; col++) s += w.J[i * n + col] * w.J[k * n + col];
-      w.A[i * m + k] = s;
+      for (let x = w.nzStart[i]; x < w.nzStart[i + 1]; x++) s += w.J[i * n + w.nzCol[x]] * w.J[k * n + w.nzCol[x]];
+      w.A0[i * m + k] = s;
     }
-    maxDiag = Math.max(maxDiag, w.A[i * m + i]);
+    maxDiag = Math.max(maxDiag, w.A0[i * m + i]);
   }
-  let shift = 1e-12 * maxDiag;
-  const A0 = w.A.slice();
+  if (maxDiag === 0) return false;
+  let shift = 1e-9 * maxDiag;
   for (;;) {
-    w.A.set(A0);
+    w.A.set(w.A0);
     for (let i = 0; i < m; i++) w.A[i * m + i] += shift;
     if (choleskyFactor(w.A, m)) break;
     shift *= 100;
     if (shift > maxDiag) return false;
   }
   w.res.set(w.Q);
-  // Two passes: the second removes the small error the shift introduces.
-  for (let pass = 0; pass < 3; pass++) {
+  w.lastLeft = Infinity;
+  for (let pass = 0; pass < 200; pass++) {
     for (let i = 0; i < m; i++) {
       let s = 0;
-      for (let col = 0; col < n; col++) s += w.J[i * n + col] * w.res[col];
+      for (let x = w.nzStart[i]; x < w.nzStart[i + 1]; x++) s += w.J[i * n + w.nzCol[x]] * w.res[w.nzCol[x]];
       w.rhs[i] = -s;
     }
     choleskySubst(w.A, w.rhs, m);
@@ -747,13 +791,25 @@ function solveStatics(c: Compiled, prims: Prim[], st: State, w: StaticsWork): bo
     for (let i = 0; i < m; i++) {
       const li = w.lam[i];
       if (li === 0) continue;
-      for (let col = 0; col < n; col++) w.res[col] += w.J[i * n + col] * li;
+      for (let x = w.nzStart[i]; x < w.nzStart[i + 1]; x++) w.res[w.nzCol[x]] += w.J[i * n + w.nzCol[x]] * li;
     }
+    const left = maxAbs(w.res);
+    if (left <= 1e-11 * qMax) break;
+    // A load on a free motion never balances: stop once the leftover has stopped shrinking.
+    if (pass >= 3 && left > 0.999 * w.lastLeft) break;
+    w.lastLeft = left;
   }
   return maxAbs(w.res) <= 1e-6 * qMax;
 }
 
-function readValues(c: Compiled, prims: Prim[], st: State, lam: Float64Array, out: Record<string, number>): void {
+function readValues(
+  c: Compiled,
+  prims: Prim[],
+  st: State,
+  lam: Float64Array,
+  out: Record<string, number>,
+  wrenches: Record<string, Wrench>,
+): void {
   const force = new Map<string, Vec3>();
   const moment = new Map<string, Vec3>();
   let row = 0;
@@ -780,19 +836,33 @@ function readValues(c: Compiled, prims: Prim[], st: State, lam: Float64Array, ou
     }
     row += prim.rows;
   }
-  for (const [id, F] of force) out[`reaction:${id}`] = norm(F);
-  for (const [id, M] of moment) out[`moment:${id}`] = norm(M) / 1000;
+  for (const [id, F] of force) {
+    const M = moment.get(id) ?? ZERO;
+    out[`reaction:${id}`] = norm(F);
+    out[`moment:${id}`] = norm(M) / 1000;
+    wrenches[id] = { force: F, moment: M };
+  }
 }
 
-function readMeasures(c: Compiled, st: State, prev: Record<string, number> | null, out: Record<string, number>): void {
+/**
+ * Reads joint angles, travels and link lengths into `out`. An angle is taken
+ * as the turn closest to its previous value in `prev`, so it stays continuous.
+ */
+function readMeasures(
+  c: Compiled,
+  st: State,
+  prev: Record<string, number>,
+  out: Record<string, number>,
+  anglesOnly: boolean,
+): void {
   for (const ms of c.measures) {
     const prim = ms.prim;
     if (ms.kind === 'angle') {
       let deg = primAngle(st, prim) / DEG;
-      const before = prev?.[ms.key];
+      const before = prev[ms.key];
       if (before !== undefined && Number.isFinite(before)) deg += 360 * Math.round((before - deg) / 360);
       out[ms.key] = deg;
-    } else {
+    } else if (!anglesOnly) {
       const rA = lever(st, prim.a, prim.sa);
       const rB = lever(st, prim.b, prim.sb);
       const d = sub(position(st, prim.b, prim.sb, rB), position(st, prim.a, prim.sa, rA));
@@ -831,7 +901,7 @@ export function runSweep(model: Model): SweepResult {
   const issues = validateModel(model);
   if (issues.some((i) => i.level === 'error')) return emptyResult(issues);
   const c = compile(model);
-  const { analysis, followerPrim, issue } = analyze(c);
+  const { analysis, kin, issue } = analyze(c);
   if (issue) issues.push(issue);
   const base: SweepResult = {
     ok: false,
@@ -846,8 +916,6 @@ export function runSweep(model: Model): SweepResult {
   };
   if (issue) return base;
 
-  const kin: Prim[] = [...c.passive, ...c.effort.filter((e) => e !== followerPrim)];
-  if (c.drive) kin.push(c.drive);
   const stat: Prim[] = [...c.passive, ...c.effort];
   const drivePrim = c.drive ?? c.driveEffort;
   const setDriver = (s: number) => {
@@ -863,49 +931,58 @@ export function runSweep(model: Model): SweepResult {
   const steps = Math.max(1, Math.round(model.sweep.steps));
   const ds = (to - from) / steps;
 
-  // Walk from the design configuration (driver = 0) to the start of the range.
-  let alive = true;
-  if (from !== 0) {
-    const stride = Math.abs(ds) > 0 ? Math.abs(ds) : Math.abs(from) / 10;
-    const pre = Math.max(1, Math.ceil(Math.abs(from) / stride));
-    for (let k = 1; k <= pre && alive; k++) {
-      setDriver((from * k) / pre);
-      alive = solvePose(c, kin, st, kw);
+  // The driver is never moved by more than a small stride at once, however
+  // coarse the requested steps are, so the solution follows one continuous
+  // motion and an angle step can never wrap around.
+  const stride = c.driverUnit === 'deg' ? 5 : 0.02 * c.Lc;
+  let at = 0; // driver value of the state held in `good`
+  // Joint angles are followed through every small move, so they stay
+  // continuous past half a turn (a crank at 300 deg reads 300, not -60).
+  let angles: Record<string, number> = {};
+  let anglesGood: Record<string, number> = {};
+  const moveTo = (target: number): boolean => {
+    const parts = Math.max(1, Math.ceil(Math.abs(target - at) / stride - 1e-9));
+    for (let i = 1; i <= parts; i++) {
+      setDriver(at + ((target - at) * i) / parts);
+      if (!solvePose(c, kin, st, kw)) {
+        st.p.set(good.p);
+        st.R.set(good.R);
+        angles = { ...anglesGood };
+        return false;
+      }
+      readMeasures(c, st, angles, angles, true);
     }
-  }
-  good.p.set(st.p);
-  good.R.set(st.R);
+    good.p.set(st.p);
+    good.R.set(st.R);
+    anglesGood = { ...angles };
+    at = target;
+    return true;
+  };
 
-  let prev: Record<string, number> | null = null;
+  // From the design configuration (driver = 0) to the start of the range, then
+  // through it. Once a position cannot be reached, the ones beyond it cannot
+  // be reached by continuous motion either.
+  let alive = from === 0 ? true : moveTo(from);
   for (let k = 0; k <= steps; k++) {
     const s = from + ds * k;
     const values: Record<string, number> = {};
-    let ok = alive;
-    if (ok) {
-      setDriver(s);
-      ok = solvePose(c, kin, st, kw);
-      if (ok) {
-        good.p.set(st.p);
-        good.R.set(st.R);
-      } else {
-        st.p.set(good.p);
-        st.R.set(good.R);
-      }
-    }
+    const wrenches: Record<string, Wrench> = {};
+    if (alive) alive = moveTo(s);
+    const ok = alive;
     let balanced = false;
     if (ok) {
       balanced = solveStatics(c, stat, st, sw);
-      readValues(c, stat, st, sw.lam, values);
-      readMeasures(c, st, prev, values);
-      prev = values;
+      readValues(c, stat, st, sw.lam, values, wrenches);
+      readMeasures(c, st, angles, values, false);
     } else {
       for (const info of c.series) values[info.key] = NaN;
     }
-    base.steps.push({ s, ok, balanced, values, poses: snapshot(c, good) });
+    base.steps.push({ s, ok, balanced, values, wrenches, poses: snapshot(c, good) });
   }
   setDriver(0);
 
   const reached = base.steps.filter((x) => x.ok).length;
+  const plural = (count: number, one: string, many: string) => (count === 1 ? one : many);
   if (reached < base.steps.length) {
     issues.push({
       level: 'warning',
@@ -921,11 +998,22 @@ export function runSweep(model: Model): SweepResult {
       message:
         'The loads are not held in every position: a part is free to move under load. Add an actuator, a motor or a joint that holds it.',
     });
+  } else if (analysis.free > 0) {
+    issues.push({
+      level: 'warning',
+      message: `${analysis.free} ${plural(analysis.free, 'freedom of motion is', 'freedoms of motion are')} not controlled by the moved joint or a held actuator, for example a ball-ended part turning about its own axis. No load acts on ${plural(analysis.free, 'it', 'them')}, so the forces are right, but the drawn position of those parts is one of several possible.`,
+    });
   }
   if (analysis.redundant > 0) {
     issues.push({
       level: 'warning',
-      message: `${analysis.redundant} constraint${analysis.redundant === 1 ? '' : 's'} repeat what other joints already enforce. Actuator forces are still exact; the split of reaction forces between those joints is one of several possible.`,
+      message: `${analysis.redundant} ${plural(analysis.redundant, 'constraint repeats', 'constraints repeat')} what other joints already enforce. Actuator forces are still exact; the split of reaction forces between those joints is one of several possible.`,
+    });
+  }
+  if (analysis.repeatedActuators > 0) {
+    issues.push({
+      level: 'warning',
+      message: `${analysis.repeatedActuators} ${plural(analysis.repeatedActuators, 'actuator or motor acts', 'actuators or motors act')} on a motion that others already control. Their combined effect is right, but how the effort is shared between them is one of several possible splits.`,
     });
   }
   base.ok = reached === base.steps.length && base.steps.every((x) => x.balanced);
@@ -978,4 +1066,23 @@ export function debugConstraints(model: Model): {
       return J;
     },
   };
+}
+
+// Exposed for tests: the rank of the joint-and-rod constraints, and of all
+// constraints with actuators held, by the fast routine and by singular values.
+export function debugRanks(model: Model): { fast: number[]; reference: number[] } {
+  const c = compile(model);
+  const st = newState(c);
+  const sets = [c.passive, [...c.passive, ...c.effort]];
+  const fast: number[] = [];
+  const reference: number[] = [];
+  for (const prims of sets) {
+    const m = totalRows(prims);
+    const Phi = new Float64Array(m);
+    const J = new Float64Array(m * c.n);
+    evalPrims(c, prims, st, Phi, J);
+    fast.push(rankByElimination(J, m, c.n));
+    reference.push(matrixRank(J, m, c.n));
+  }
+  return { fast, reference };
 }

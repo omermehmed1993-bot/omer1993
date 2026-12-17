@@ -139,9 +139,107 @@ export function spatialPreset(): Model {
   };
 }
 
+/** Boom, stick and bucket with three hydraulic cylinders and a bucket linkage. */
+export function excavatorPreset(): Model {
+  const y: [number, number, number] = [0, 1, 0];
+  return {
+    name: 'Excavator arm with three cylinders',
+    points: [
+      { id: 'BO', name: 'Boom foot', pos: [0, 0, 0] },
+      { id: 'BCG', name: 'Boom cylinder base', pos: [300, 0, -250] },
+      { id: 'BCB', name: 'Boom cylinder mount', pos: [1100, 0, 500] },
+      { id: 'BS', name: 'Stick pivot', pos: [2800, 0, 1400] },
+      { id: 'SCB', name: 'Stick cylinder base', pos: [1600, 0, 1300] },
+      { id: 'SCS', name: 'Stick cylinder mount', pos: [2900, 0, 1900] },
+      { id: 'SB', name: 'Bucket pivot', pos: [3300, 0, -200] },
+      { id: 'KCS', name: 'Bucket cylinder base', pos: [2950, 0, 1500] },
+      { id: 'RKS', name: 'Rocker pivot', pos: [3150, 0, 300] },
+      { id: 'RKP', name: 'Rocker pin', pos: [3450, 0, 350] },
+      { id: 'BKP', name: 'Bucket link pin', pos: [3550, 0, -50] },
+      { id: 'TOOTH', name: 'Bucket tooth', pos: [3000, 0, -700] },
+      { id: 'CBOOM', name: 'Boom centre of mass', pos: [1500, 0, 900] },
+      { id: 'CSTICK', name: 'Stick centre of mass', pos: [3050, 0, 700] },
+      { id: 'CBUCKET', name: 'Bucket centre of mass', pos: [3250, 0, -450] },
+    ],
+    bodies: [
+      ground,
+      { id: 'boom', name: 'Boom', mass: 900, com: 'CBOOM' },
+      { id: 'stick', name: 'Stick', mass: 400, com: 'CSTICK' },
+      { id: 'bucket', name: 'Bucket', mass: 250, com: 'CBUCKET' },
+      { id: 'rocker', name: 'Rocker', mass: 0 },
+    ],
+    joints: [
+      { id: 'boomPivot', name: 'Boom foot', type: 'revolute', bodyA: GROUND, bodyB: 'boom', point: 'BO', axis: y },
+      { id: 'stickPivot', name: 'Stick pivot', type: 'revolute', bodyA: 'boom', bodyB: 'stick', point: 'BS', axis: y },
+      { id: 'bucketPivot', name: 'Bucket pivot', type: 'revolute', bodyA: 'stick', bodyB: 'bucket', point: 'SB', axis: y },
+      { id: 'rockerPivot', name: 'Rocker pivot', type: 'revolute', bodyA: 'stick', bodyB: 'rocker', point: 'RKS', axis: y },
+    ],
+    links: [
+      { id: 'boomCyl', name: 'Boom cylinder', kind: 'actuator', bodyA: GROUND, pointA: 'BCG', bodyB: 'boom', pointB: 'BCB' },
+      { id: 'stickCyl', name: 'Stick cylinder', kind: 'actuator', bodyA: 'boom', pointA: 'SCB', bodyB: 'stick', pointB: 'SCS' },
+      { id: 'bucketCyl', name: 'Bucket cylinder', kind: 'actuator', bodyA: 'stick', pointA: 'KCS', bodyB: 'rocker', pointB: 'RKP' },
+      { id: 'bucketRod', name: 'Bucket link', kind: 'rod', bodyA: 'rocker', pointA: 'RKP', bodyB: 'bucket', pointB: 'BKP' },
+    ],
+    loads: [{ id: 'dig', name: 'Digging force', body: 'bucket', point: 'TOOTH', force: [8000, 0, 12000] }],
+    gravity: [0, 0, -9.81],
+    sweep: { driver: { kind: 'link', id: 'bucketCyl' }, from: -150, to: 150, steps: 20 },
+    optimization: {
+      variables: [
+        { point: 'RKP', axis: 0, min: 3300, max: 3650 },
+        { point: 'RKP', axis: 2, min: 250, max: 550 },
+        { point: 'BKP', axis: 0, min: 3450, max: 3700 },
+        { point: 'BKP', axis: 2, min: -200, max: 50 },
+      ],
+      objective: { metric: 'link:bucketCyl', aggregate: 'peak', goal: 'min' },
+      constraints: [
+        { metric: 'coord:bucketPivot', aggregate: 'range', op: '>=', limit: 60 },
+        { metric: 'length:bucketCyl', aggregate: 'ratio', op: '<=', limit: 1.6 },
+      ],
+    },
+  };
+}
+
+/** A platform carried by six linear actuators (Stewart platform). */
+export function platformPreset(): Model {
+  const deg = Math.PI / 180;
+  const baseAngles = [-15, 15, 105, 135, 225, 255];
+  const topAngles = [-45, 45, 75, 165, 195, 285];
+  const round = (v: number) => Math.round(v * 1000) / 1000;
+  const points: Model['points'] = [];
+  const links: Model['links'] = [];
+  for (let i = 0; i < 6; i++) {
+    points.push({ id: `B${i}`, name: `Base mount ${i + 1}`, pos: [round(300 * Math.cos(baseAngles[i] * deg)), round(300 * Math.sin(baseAngles[i] * deg)), 0] });
+    points.push({ id: `T${i}`, name: `Platform mount ${i + 1}`, pos: [round(180 * Math.cos(topAngles[i] * deg)), round(180 * Math.sin(topAngles[i] * deg)), 400] });
+    links.push({ id: `leg${i}`, name: `Actuator ${i + 1}`, kind: 'actuator', bodyA: GROUND, pointA: `B${i}`, bodyB: 'platform', pointB: `T${i}` });
+  }
+  points.push({ id: 'COM', name: 'Platform centre of mass', pos: [10, -5, 420] }, { id: 'Q', name: 'Tool point', pos: [60, 40, 430] });
+  return {
+    name: 'Platform on six actuators',
+    points,
+    bodies: [ground, { id: 'platform', name: 'Platform', mass: 12, com: 'COM' }],
+    joints: [],
+    links,
+    loads: [{ id: 'tool', name: 'Tool force', body: 'platform', point: 'Q', force: [40, 25, -150] }],
+    gravity: [0, 0, -9.81],
+    sweep: { driver: { kind: 'link', id: 'leg0' }, from: -40, to: 40, steps: 16 },
+    optimization: {
+      variables: [
+        { point: 'B0', axis: 0, min: 200, max: 380 },
+        { point: 'B0', axis: 1, min: -200, max: 0 },
+        { point: 'T0', axis: 0, min: 60, max: 200 },
+        { point: 'T0', axis: 1, min: -200, max: -60 },
+      ],
+      objective: { metric: 'link:leg0', aggregate: 'peak', goal: 'min' },
+      constraints: [],
+    },
+  };
+}
+
 export const PRESETS: { id: string; make: () => Model }[] = [
   { id: 'arm', make: armPreset },
   { id: 'leg', make: legPreset },
   { id: 'gripper', make: gripperPreset },
   { id: 'spatial', make: spatialPreset },
+  { id: 'excavator', make: excavatorPreset },
+  { id: 'platform', make: platformPreset },
 ];

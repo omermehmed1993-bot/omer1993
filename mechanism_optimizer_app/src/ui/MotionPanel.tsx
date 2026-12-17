@@ -73,9 +73,9 @@ export function MotionPanel(props: {
   const driverValue = `${model.sweep.driver.kind}:${model.sweep.driver.id}`;
   const info = result.series.find((s) => s.key === props.seriesKey) ?? result.series[0];
   const step = result.steps[Math.min(props.stepIndex, result.steps.length - 1)];
-  const follower = result.analysis?.follower;
-  const followerName =
-    model.links.find((l) => l.id === follower)?.name ?? model.joints.find((j) => j.id === follower)?.name ?? null;
+  const followerNames = (result.analysis?.followers ?? [])
+    .map((id) => model.links.find((l) => l.id === id)?.name ?? model.joints.find((j) => j.id === id)?.name ?? '')
+    .filter((name) => name !== '');
   const limit = model.optimization.constraints.find(
     (c) => info && c.metric === info.key && (c.aggregate === 'peak' || c.aggregate === 'max' || c.aggregate === 'min'),
   );
@@ -114,7 +114,11 @@ export function MotionPanel(props: {
         </div>
         <p className="hint">
           Values are measured from the drawn pose.
-          {followerName ? ` ${followerName} follows the motion and supplies the effort.` : ''}
+          {followerNames.length === 1
+            ? ` ${followerNames[0]} follows the motion and supplies the effort.`
+            : followerNames.length > 1
+              ? ` ${followerNames.join(', ')} follow the motion and supply the effort.`
+              : ''}
         </p>
         <StatusChips result={result} />
         {result.issues.length > 0 && (

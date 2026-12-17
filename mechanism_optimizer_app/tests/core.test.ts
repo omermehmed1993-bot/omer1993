@@ -86,7 +86,7 @@ describe('statics', () => {
     const fx = act * dir[0];
     const fz = act * dir[1] - 100 - 3 * 9.81;
     expect(r.steps[0].values['reaction:jS']).toBeCloseTo(Math.hypot(fx, fz), 6);
-    expect(r.analysis).toMatchObject({ dof: 1, dofLocked: 0, redundant: 0, follower: 'act' });
+    expect(r.analysis).toMatchObject({ dof: 1, dofLocked: 0, redundant: 0, followers: ['act'], free: 0 });
   });
 
   // Work done by the actuators between two neighbouring positions must equal

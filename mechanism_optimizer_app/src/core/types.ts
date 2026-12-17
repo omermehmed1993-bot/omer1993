@@ -122,14 +122,27 @@ export interface StepResult {
   ok: boolean; // the pose was reached
   balanced: boolean; // the loads are carried (no loaded free motion)
   values: Record<string, number>;
+  /**
+   * Per joint id: the force (N) and moment (N·mm) the joint applies to its
+   * second body, at that body's joint point, in world axes. The first body
+   * gets the opposite. A motor's own torque or force is not included here.
+   */
+  wrenches: Record<string, Wrench>;
   poses: BodyPose[]; // one per moving body, in SweepResult.bodyIds order
+}
+
+export interface Wrench {
+  force: Vec3;
+  moment: Vec3;
 }
 
 export interface Analysis {
   dof: number; // freedoms with every actuator and motor free
   dofLocked: number; // freedoms left with every actuator and motor held
-  redundant: number; // constraints that repeat what others already enforce
-  follower: string | null; // link or joint id whose length/angle follows the driver
+  redundant: number; // joint and rod constraints that repeat what others already enforce
+  followers: string[]; // ids of actuators and motors that move with the driver instead of holding position
+  free: number; // freedoms that neither the driver nor a held actuator controls during the motion
+  repeatedActuators: number; // actuators and motors that act on a motion others already control
 }
 
 export interface SweepResult {

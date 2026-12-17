@@ -66,9 +66,11 @@ position.
 | `src/core/types.ts` | model and result types |
 | `src/core/solver.ts` | constraints, position solve, force balance, sweep |
 | `src/core/optimize.ts` | goal and limit evaluation, the optimizer, sensitivities |
-| `src/core/presets.ts` | four example mechanisms |
+| `src/core/presets.ts` | six example mechanisms |
 | `src/ui/` | React interface: model tables, 3D view, chart, panels |
 | `tests/core.test.ts` | solver tests |
+| `tests/complex.test.ts` | many-part mechanisms against physical laws and closed forms |
+| `tests/models.ts`, `tests/invariants.ts` | test mechanisms and the independent checks |
 
 The core has no browser dependencies and can be used from a script:
 
@@ -82,7 +84,10 @@ const best = optimizeSync(model).best;
 
 ## How the solver is checked
 
-The tests compare the solver with independent calculations:
+`npm test` runs two suites. Neither compares the solver with its own earlier
+output; every check is against an independent calculation or a physical law.
+
+`tests/core.test.ts` covers the building blocks:
 
 - the actuator force of the arm example against moment divided by lever arm;
 - for every example, the work done by actuators between neighbouring positions
@@ -91,9 +96,42 @@ The tests compare the solver with independent calculations:
 - a four-bar built from four hinges against the same four-bar built with a rod;
 - the optimizer reaching the same answer from different starting designs.
 
+`tests/complex.test.ts` runs 16 mechanisms with many parts (a six-joint serial
+arm, a platform on six actuators, an excavator arm with three cylinders, scissor
+lifts with up to 23 parts, a spatial four-bar, slider-cranks and the examples)
+and checks for each one, at every position:
+
+- every joint and rod is still assembled (pin points coincide, axes stay
+  aligned, rods keep their length) to one part in a million of the model size;
+- every part is in force and moment balance under the reported joint, rod and
+  actuator forces, its weight and the loads, computed from the output alone;
+- the work done by the moving actuator equals the work taken by the loads;
+- the answers do not change when the whole mechanism is moved and turned in
+  space, when the lists are reordered, when the model is scaled, or when the
+  two parts of every joint are swapped.
+
+It also compares against closed-form answers: motor torques of the serial arm
+(moment of everything outboard about each axis), actuator forces of the
+platform (an independent 6 x 6 solve), and the height and ram force of the
+scissor lift.
+
+### Conventions worth knowing
+
+- A joint's reaction force and moment are what the joint applies to its second
+  part, with the moment taken about the joint point on that part. For a sliding
+  joint the two parts' joint points separate as it slides, so swapping the
+  parts changes the reported moment (the physics is the same).
+- Joint angles are continuous over a range: a full turn reads 360, not 0.
+- If the moving actuator forces another actuator to change length (they act on
+  the same freedom), the other one is let go and the tool says so. If two
+  actuators or motors hold the same freedom, the way the load is shared between
+  them is not unique and the tool says so.
+
 ## Known limits
 
 - Forces are static. There is no inertia, friction or contact.
+- Parts are known only by their points, mass and centre of mass. Nothing checks
+  whether two parts would collide or whether a joint runs past its travel.
 - One quantity is moved through its range at a time.
 - When constraints repeat each other, actuator forces are still exact, but the
   split of reaction forces between the joints involved is one of several

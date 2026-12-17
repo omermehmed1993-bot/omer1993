@@ -13,4 +13,4 @@ export {
   type OptProgress,
   type Sensitivity,
 } from './optimize';
-export { PRESETS, armPreset, legPreset, gripperPreset, spatialPreset } from './presets';
+export { PRESETS, armPreset, legPreset, gripperPreset, spatialPreset, excavatorPreset, platformPreset } from './presets';

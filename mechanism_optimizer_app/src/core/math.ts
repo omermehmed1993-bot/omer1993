@@ -167,6 +167,59 @@ export function matrixRank(M: ArrayLike<number>, m: number, n: number, tol = 1e-
   return sv.filter((s) => s > tol * sv[0]).length;
 }
 
+/**
+ * Numerical rank of an m x n row-major matrix by Gaussian elimination with
+ * complete pivoting. Far cheaper than singular values; used where the rank of
+ * a large constraint matrix is needed many times.
+ */
+export function rankByElimination(M: ArrayLike<number>, m: number, n: number, tol = 1e-9): number {
+  if (m === 0 || n === 0) return 0;
+  const A = new Float64Array(m * n);
+  for (let i = 0; i < m * n; i++) A[i] = M[i];
+  let rank = 0;
+  let first = 0;
+  const lim = Math.min(m, n);
+  for (let k = 0; k < lim; k++) {
+    let big = 0;
+    let pr = k;
+    let pc = k;
+    for (let i = k; i < m; i++) {
+      for (let j = k; j < n; j++) {
+        const v = Math.abs(A[i * n + j]);
+        if (v > big) {
+          big = v;
+          pr = i;
+          pc = j;
+        }
+      }
+    }
+    if (k === 0) first = big;
+    if (big === 0 || big <= tol * first) break;
+    if (pr !== k) {
+      for (let j = 0; j < n; j++) {
+        const t = A[k * n + j];
+        A[k * n + j] = A[pr * n + j];
+        A[pr * n + j] = t;
+      }
+    }
+    if (pc !== k) {
+      for (let i = 0; i < m; i++) {
+        const t = A[i * n + k];
+        A[i * n + k] = A[i * n + pc];
+        A[i * n + pc] = t;
+      }
+    }
+    const piv = A[k * n + k];
+    for (let i = k + 1; i < m; i++) {
+      const f = A[i * n + k] / piv;
+      if (f === 0) continue;
+      for (let j = k; j < n; j++) A[i * n + j] -= f * A[k * n + j];
+    }
+    rank++;
+  }
+  return rank;
+}
+
 /** Wraps an angle to (-pi, pi]. */
 export function wrapAngle(a: number): number {
   let x = a % (2 * Math.PI);
