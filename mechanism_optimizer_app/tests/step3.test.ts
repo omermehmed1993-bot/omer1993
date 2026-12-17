@@ -3,6 +3,7 @@ import {
   CLEARANCE_KEY,
   GROUND,
   armPreset,
+  optimize,
   optimizeSync,
   repeatOptimizeSync,
   toleranceStudySync,
@@ -10,6 +11,15 @@ import {
 } from '../src/core';
 
 const s20 = Math.sin((20 * Math.PI) / 180);
+
+/** One finished search, with everything the optimizer reports at the end. */
+function optimizeRun(model: Model, seed: number) {
+  const it = optimize(model, seed);
+  for (;;) {
+    const r = it.next();
+    if (r.done) return r.value;
+  }
+}
 const c20 = Math.cos((20 * Math.PI) / 180);
 
 /**
@@ -101,6 +111,31 @@ describe('repeating the search from other random starts', () => {
     expect(other.design.objective).toBeCloseTo(high.gap, 1);
     expect(other.behind).toBeCloseTo((low.gap - high.gap) / low.gap, 2);
     expect(other.searches).toBeGreaterThan(0);
+  }, 120000);
+});
+
+describe('a finished search handed to the repeats', () => {
+  test('counts as one of them without being run again: the report is the same as running all the seeds', () => {
+    const model = ballAndBars(650, -700);
+    const first = optimizeRun(model, 1);
+    const handed = repeatOptimizeSync(model, [2, 3], first);
+    const direct = repeatOptimizeSync(model, [1, 2, 3]);
+    expect(handed.results.map((r) => r.x)).toEqual(direct.results.map((r) => r.x));
+    expect(handed.best.x).toEqual(direct.best.x);
+    expect(handed.sameDesign).toBe(direct.sameDesign);
+    expect(handed.sameGoal).toBe(direct.sameGoal);
+    expect(handed.optima.map((o) => [o.design.x, o.searches, o.repeats, o.behind])).toEqual(direct.optima.map((o) => [o.design.x, o.searches, o.repeats, o.behind]));
+    expect(handed.evaluations).toBe(direct.evaluations);
+  }, 120000);
+
+  test('the report never ranks the handed-in result below a worse one', () => {
+    // seeds whose own best is behind the finished search must not push it out of first place
+    const model = ballAndBars(650, -700);
+    const first = optimizeRun(model, 1);
+    const report = repeatOptimizeSync(model, [2], first);
+    const better = (a: number, b: number) => a >= b - 1e-9; // the goal is maximised
+    expect(better(report.best.objective, first.best.objective)).toBe(true);
+    expect(report.optima[0].design.objective).toBeCloseTo(report.best.objective, 9);
   }, 120000);
 });
 

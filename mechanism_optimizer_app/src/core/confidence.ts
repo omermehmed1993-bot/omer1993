@@ -3,7 +3,7 @@
 // the goal is lost when the points are made within a manufacturing tolerance.
 
 import { mulberry32 } from './math';
-import { aggregate, evaluateDesign, limitMet, optimize, sensitivityOf, type Evaluation, type Sensitivity } from './optimize';
+import { aggregate, evaluateDesign, limitMet, optimize, sensitivityOf, type Evaluation, type OptProgress, type Sensitivity } from './optimize';
 import { runSweep } from './solver';
 import type { Model } from './types';
 
@@ -20,7 +20,7 @@ export interface Optimum {
 
 export interface RepeatReport {
   seeds: number[];
-  results: Evaluation[]; // the final design of each repeat, in seed order
+  results: Evaluation[]; // the final design of each repeat: the finished search that was handed in, if any, then one per seed
   best: Evaluation;
   /** Repeats that ended at the best design (same point coordinates within the match tolerance). */
   sameDesign: number;
@@ -51,13 +51,24 @@ const GOAL_MATCH = 5e-3;
  * search is the same each time; only the random starting designs differ. It
  * is a generator so the caller can run it in slices: each yield is one design
  * evaluated, and the last one carries the report.
+ *
+ * `first` is a search of the same model that has already finished (with a
+ * seed that is not in `seeds`): it is counted as one of the repeats without
+ * being run again, so the report covers the result the user is looking at.
  */
-export function* repeatOptimize(model: Model, seeds: number[] = [1, 2, 3, 4, 5]): Generator<RepeatProgress, RepeatReport> {
+export function* repeatOptimize(model: Model, seeds: number[] = [1, 2, 3, 4, 5], first?: OptProgress): Generator<RepeatProgress, RepeatReport> {
   const goal = model.optimization.objective.goal;
   const results: Evaluation[] = [];
-  const all: { design: Evaluation; converged: boolean }[] = [];
+  const ends: Evaluation[] = []; // where local searches closed in, over all repeats
   let evaluations = 0;
   let budget = 0;
+  const given = first ? 1 : 0;
+  const repeats = seeds.length + given;
+  if (first) {
+    results.push(first.best);
+    ends.push(...first.ends.filter((e) => e.converged).map((e) => e.design));
+    evaluations = first.evaluations;
+  }
   for (let k = 0; k < seeds.length; k++) {
     const it = optimize(model, seeds[k]);
     let before = 0;
@@ -65,13 +76,13 @@ export function* repeatOptimize(model: Model, seeds: number[] = [1, 2, 3, 4, 5])
       const r = it.next();
       evaluations += r.value.evaluations - before;
       before = r.value.evaluations;
-      if (k === 0) budget = r.value.budget * seeds.length;
+      if (k === 0) budget = r.value.budget * repeats;
       if (r.done) {
         results.push(r.value.best);
-        all.push(...r.value.ends, { design: r.value.best, converged: true });
+        ends.push(...r.value.ends.filter((e) => e.converged).map((e) => e.design));
         break;
       }
-      yield { repeat: k, repeats: seeds.length, evaluations, budget, report: null };
+      yield { repeat: k + given, repeats, evaluations, budget, report: null };
     }
   }
   const order = (a: Evaluation, b: Evaluation) => (a.feasible !== b.feasible ? (a.feasible ? -1 : 1) : a.cost - b.cost);
@@ -81,18 +92,20 @@ export function* repeatOptimize(model: Model, seeds: number[] = [1, 2, 3, 4, 5])
     const scale = Math.max(Math.abs(best.objective), 1e-12);
     return ((goal === 'min' ? e.objective - best.objective : best.objective - e.objective) / scale);
   };
-  // Group the ends of all searches into distinct designs, best first.
+  // Group the final answers and the ends of all local searches into distinct designs, best first. The
+  // final answers go first, so a design that a repeat ended at is listed exactly as that repeat reported it.
   const optima: Optimum[] = [];
-  for (const end of all.filter((e) => e.converged && e.design.feasible).sort((a, b) => order(a.design, b.design))) {
-    const home = optima.find((o) => sameDesign(model, o.design.x, end.design.x));
-    if (home) home.searches++;
-    else optima.push({ design: end.design, searches: 1, repeats: 0, behind: Math.max(0, behindOf(end.design)) });
-  }
-  for (const r of results) {
+  for (const r of results.filter((e) => e.feasible).sort(order)) {
     const home = optima.find((o) => sameDesign(model, o.design.x, r.x));
     if (home) home.repeats++;
+    else optima.push({ design: r, searches: 0, repeats: 1, behind: Math.max(0, behindOf(r)) });
   }
-  for (const o of optima) o.searches -= o.repeats; // each repeat's final answer was added as one more end above
+  for (const end of ends.filter((e) => e.feasible).sort(order)) {
+    const home = optima.find((o) => sameDesign(model, o.design.x, end.x));
+    if (home) home.searches++;
+    else optima.push({ design: end, searches: 1, repeats: 0, behind: Math.max(0, behindOf(end)) });
+  }
+  optima.sort((a, b) => a.behind - b.behind);
   const report: RepeatReport = {
     seeds,
     results,
@@ -102,12 +115,12 @@ export function* repeatOptimize(model: Model, seeds: number[] = [1, 2, 3, 4, 5])
     optima,
     evaluations,
   };
-  yield { repeat: seeds.length - 1, repeats: seeds.length, evaluations, budget: evaluations, report };
+  yield { repeat: repeats - 1, repeats, evaluations, budget: evaluations, report };
   return report;
 }
 
-export function repeatOptimizeSync(model: Model, seeds?: number[]): RepeatReport {
-  const it = repeatOptimize(model, seeds);
+export function repeatOptimizeSync(model: Model, seeds?: number[], first?: OptProgress): RepeatReport {
+  const it = repeatOptimize(model, seeds, first);
   for (;;) {
     const r = it.next();
     if (r.done) return r.value;

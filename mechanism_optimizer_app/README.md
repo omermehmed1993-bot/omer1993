@@ -59,6 +59,16 @@ position.
   average, range, value at the start or end, and others), subject to limits on
   other quantities such as an actuator's stroke ratio.
 - **Sensitivity**: how much the goal changes per mm for every point coordinate.
+- **How far a result can be trusted**: after a run, the search can be repeated
+  from four other sets of random starts. The report says how many of the five
+  searches reached the best goal and how many ended at the same design, and
+  lists every distinct design a search closed in on with how far it is behind
+  the best; any of them can be taken over.
+- **Manufacturing tolerance**: with every point coordinate off by up to a
+  given amount, 200 builds are tried (half with every coordinate at one end of
+  its tolerance, half spread inside it). Reported are the goal as drawn, the
+  worst build, the value 19 of 20 builds stay within, how many builds still
+  move and meet every limit, and the coordinates the goal depends on most.
 - **Travel stops**: positions where a joint or actuator is beyond its stop are
   marked and counted (the motion is not cut short there), and the optimizer
   accepts no design that passes one.
@@ -79,6 +89,7 @@ position.
 | `src/core/types.ts` | model and result types |
 | `src/core/solver.ts` | constraints, position solve, force balance, sweep |
 | `src/core/optimize.ts` | goal and limit evaluation, the optimizer, sensitivities |
+| `src/core/confidence.ts` | repeated searches with the list of distinct optima, tolerance study |
 | `src/core/clearance.ts` | bars of each part, distance between bars, smallest clearance over the motion |
 | `src/core/presets.ts` | six example mechanisms |
 | `src/ui/` | React interface: model tables, 3D view, chart, panels |
@@ -88,6 +99,7 @@ position.
 | `tests/regressions.test.ts` | one test per defect found in review |
 | `tests/step1.test.ts` | dead-centre starts, non-unique forces, travel stops |
 | `tests/clearance.test.ts` | clearance between parts against hand calculations |
+| `tests/step3.test.ts` | repeated searches and the tolerance study against known answers |
 | `tests/models.ts`, `tests/invariants.ts` | test mechanisms and the independent checks |
 
 The core has no browser dependencies and can be used from a script:
@@ -166,6 +178,15 @@ holds one test for each defect an independent review found in this part (the
 result must not depend on the order of the points or on how the model is
 placed, and must not jump when a point moves a little).
 
+`tests/step3.test.ts` uses a ball on an arm between two bars, where the two
+best positions and their clearances are known in closed form: with the bars
+equally far away both positions must be listed as equally good, with one bar
+further away the nearer side must be listed as a local best with the right
+percentage behind. For the tolerance study a lever is used whose torque is
+force times arm: the worst build, the spread, the share of builds over a limit
+(a quarter of the corner builds and an eighth of the evenly spread ones) and
+the ranking of the coordinates all follow by hand.
+
 ### Conventions worth knowing
 
 - The range of motion is walked from the drawn position outwards in both
@@ -228,6 +249,12 @@ placed, and must not jump when a point moves a little).
   frees it) is refused with a message.
 - Hinges in a closed chain need exactly parallel axes (or ball joints) to
   move. Axes that differ in a late digit are pointed out, not corrected.
-- The optimizer is a global sampling followed by local searches. It is
-  repeatable and was consistent on the examples, but it does not prove that a
-  result is the global best.
+- The optimizer is a global sampling followed by local searches. It does not
+  prove that a result is the global best. On the examples with few moved
+  coordinates every repeated search ends at the same design; on the excavator
+  and the spatial four-bar the searches end at different designs up to about
+  10 % apart. Use the repeat check and take the best design it lists.
+- The tolerance study moves every point independently and by the same amount.
+  It does not know which points are machined in one setup, and it samples 200
+  builds, so a rare worst case can be missed; the first-order figures next to
+  it give the bound if every coordinate is off the worst way.

@@ -738,3 +738,48 @@ select {
 .values.clearance th.n {
   text-align: right;
 }
+
+/* ---------- how far a result can be trusted ---------- */
+.confidence {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.confidence h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+.confidence .hint,
+.outcome .hint {
+  margin: 0;
+}
+.values caption {
+  caption-side: top;
+  text-align: left;
+  color: var(--muted);
+  padding: 0 4px 4px;
+}
+.values tr.detail td {
+  border-top: 0;
+  padding-top: 0;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.optima .add {
+  height: 24px;
+  padding: 0 8px;
+}
+button.link {
+  appearance: none;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--accent);
+  cursor: pointer;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}

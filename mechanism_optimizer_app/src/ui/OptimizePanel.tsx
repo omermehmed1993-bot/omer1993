@@ -18,6 +18,7 @@ import {
 } from '../core';
 import { Num, Pick, RemoveButton, type Option } from './fields';
 import { AXIS_NAME, fmt, percentChange } from './format';
+import { RepeatCheck, ToleranceCheck } from './ConfidencePanel';
 import { seriesOptions, stopsText } from './MotionPanel';
 
 const NOT_UNIQUE_HERE =
@@ -584,6 +585,16 @@ export function OptimizePanel(props: {
                   : 'No design inside the ranges reaches the whole range of motion and meets every limit. Widen a range or relax a limit.'}
               </p>
             )}
+            {done.done && done.best.feasible && runModel.current && (
+              <RepeatCheck
+                model={runModel.current}
+                vars={runVars}
+                run={done}
+                unit={objUnit}
+                pointName={pointName}
+                onUse={(x) => runModel.current && props.onApply(applyDesign(runModel.current, x).points)}
+              />
+            )}
           </div>
         )}
       </section>
@@ -630,6 +641,8 @@ export function OptimizePanel(props: {
           </table>
         )}
       </section>
+
+      <ToleranceCheck model={model} result={result} unit={objUnit} ready={result.ok && Number.isFinite(objectiveNow)} pointName={pointName} />
     </div>
   );
 }
