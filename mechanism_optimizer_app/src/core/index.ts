@@ -33,3 +33,6 @@ export {
 } from './confidence';
 export type { LocalEnd } from './optimize';
 export { massProps, rateAt, type MassProps } from './dynamics';
+export { circleThrough, combineMass, featureAt, massFromMesh, meshProperties, nearestVertex, parseOBJ, parseSTL, weld, type Feature, type Mesh, type MeshProperties } from './mesh';
+export { meshesFromStep, type StepResult } from './step';
+export { toMJCF, toURDF, type ExportResult } from './export';
