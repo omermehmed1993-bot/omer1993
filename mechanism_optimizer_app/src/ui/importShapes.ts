@@ -22,7 +22,7 @@ function stepReader(): Promise<StepReader> {
     const missing =
       location.protocol === 'file:'
         ? 'STEP files can only be opened when the page is served, not when it is opened from disk. Run "npm run preview" and open the address it prints, or import an STL or OBJ file instead.'
-        : 'The STEP reader could not be loaded (it is a separate file beside this page). Import an STL or OBJ file instead.';
+        : 'STEP files cannot be read in this copy of the page: the STEP reader is a separate 7.6 MB file that lies beside the page when the tool is run from its repository ("npm run preview"). Import an STL or OBJ file here instead.';
     if (location.protocol === 'file:') throw new Error(missing);
     let binary: ArrayBuffer;
     try {

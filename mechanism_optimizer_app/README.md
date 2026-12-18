@@ -31,7 +31,9 @@ Other commands:
 `dist/index.html` opens straight from disk. Reading STEP files is the one
 thing that needs the page to be served (`npm run dev` or `npm run preview`),
 because the STEP reader is a separate 7.6 MB file that the page fetches the
-first time a STEP file is opened. STL and OBJ files are read without it.
+first time a STEP file is opened. STL and OBJ files are read without it. A
+copy of the page that is hosted as the single file alone reads STL and OBJ
+only and says so when a STEP file is chosen.
 
 ## How a model is described
 
