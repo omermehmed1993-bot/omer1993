@@ -29,6 +29,10 @@ export interface MechanismView {
   bounds: THREE.Sphere;
   diag: number;
   setStep(step: number): void;
+  /** Where a part is at the shown position (the identity for Ground). False when the part has no pose there. */
+  bodyMatrix(body: string, out: THREE.Matrix4): boolean;
+  /** Radius the points are drawn with, mm. */
+  pointRadius: number;
   /** Show the gap between these two checked items instead of the closest pair overall (null: the closest pair). */
   setGapPair(pair: { a: string; b: string } | null): void;
   setHighlight(selected: string | null, hovered: string | null): void;
@@ -874,7 +878,9 @@ export function buildMechanism(input: BuildInput): MechanismView {
     s.mesh.getWorldPosition(halo.position);
   };
 
+  let shown = -1;
   const setStep = (step: number) => {
+    shown = step;
     frames.setStep(step);
     ghostFrames?.setStep(step);
     for (const u of updaters) u(step);
@@ -892,6 +898,8 @@ export function buildMechanism(input: BuildInput): MechanismView {
     bounds,
     diag: d,
     setStep,
+    bodyMatrix: (body, out) => frames.matrixAt(body, shown, out),
+    pointRadius: pointR,
     setGapPair(pair) {
       gapPair = pair;
     },

@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { DesignVar, Model, SweepResult } from '../core';
 import { buildMechanism, type MechanismView } from './viewport/build';
+import { ShapeLayer, type ShapeHit, type ShapeMark, type ShownShape } from './viewport/shapes';
 import { readPalette } from './viewport/theme';
 import { fmt } from './format';
 
@@ -20,6 +21,12 @@ export interface ViewportProps {
   variables?: DesignVar[];
   /** Two checked items ('body:<id>' or 'link:<id>') whose gap to show instead of the closest pair overall. */
   gapPair?: { a: string; b: string } | null;
+  /** Imported CAD shapes to draw, each carried by its part. */
+  shapes?: ShownShape[];
+  /** A click on a shape (where no point is under the pointer) is reported here while this is set. */
+  onShapeHit?: ((hit: ShapeHit) => void) | null;
+  /** A face of a shape to mark. */
+  shapeMark?: ShapeMark | null;
   /** When this string changes, re-frame the camera to fit the whole mechanism. */
   fitKey: string;
 }
@@ -73,6 +80,12 @@ export function Viewport(props: ViewportProps): JSX.Element {
   const gapLabelRef = useRef<HTMLDivElement>(null);
   const ctxRef = useRef<Ctx | null>(null);
   const viewRef = useRef<MechanismView | null>(null);
+  const layerRef = useRef<ShapeLayer | null>(null);
+  const onShapeHitRef = useRef(props.onShapeHit ?? null);
+  onShapeHitRef.current = props.onShapeHit ?? null;
+  const shapes = props.shapes;
+  const shapeMark = props.shapeMark ?? null;
+  const picking = !!props.onShapeHit;
   const selectedRef = useRef<string | null>(selectedPoint);
   const hoveredRef = useRef<string | null>(null);
   const onSelectRef = useRef(onSelectPoint);
@@ -181,6 +194,10 @@ export function Viewport(props: ViewportProps): JSX.Element {
     sun.position.set(0.6, -0.8, 1.4);
     scene.add(hemi, sun, sun.target);
 
+    const layer = new ShapeLayer();
+    scene.add(layer.root);
+    layerRef.current = layer;
+
     const controls = new OrbitControls(camera, canvas);
     controls.enableDamping = false;
     controls.screenSpacePanning = true;
@@ -278,12 +295,25 @@ export function Viewport(props: ViewportProps): JSX.Element {
       const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
       down = null;
       if (moved > CLICK_SLOP) return;
-      onSelectRef.current(pick(e.clientX, e.clientY));
+      const id = pick(e.clientX, e.clientY);
+      const report = onShapeHitRef.current;
+      if (!id && report) {
+        // no point under the pointer: a click on a shape picks the face there
+        const rect = canvas.getBoundingClientRect();
+        const ray = new THREE.Raycaster();
+        ray.setFromCamera(new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, 1 - ((e.clientY - rect.top) / rect.height) * 2), camera);
+        const hit = layer.pick(ray);
+        if (hit) {
+          report(hit);
+          return;
+        }
+      }
+      onSelectRef.current(id);
     };
     const onMove = (e: PointerEvent) => {
       if (e.buttons !== 0) return;
       const id = pick(e.clientX, e.clientY);
-      canvas.style.cursor = id ? 'pointer' : '';
+      canvas.style.cursor = id ? 'pointer' : onShapeHitRef.current ? 'crosshair' : '';
       if (id !== hoveredRef.current) {
         hoveredRef.current = id;
         viewRef.current?.setHighlight(selectedRef.current, id);
@@ -317,6 +347,8 @@ export function Viewport(props: ViewportProps): JSX.Element {
       controls.dispose();
       viewRef.current?.dispose();
       viewRef.current = null;
+      layer.dispose();
+      layerRef.current = null;
       renderer.dispose();
       renderer.forceContextLoss();
       canvas.remove();
@@ -365,8 +397,31 @@ export function Viewport(props: ViewportProps): JSX.Element {
     if (!v) return;
     v.setGapPair(gapA && gapB ? { a: gapA, b: gapB } : null);
     v.setStep(s);
+    layerRef.current?.place((body, out) => v.bodyMatrix(body, out));
     ctxRef.current?.requestRender();
   }, [stepIndex, result, view, gapA, gapB]);
+
+  // ---- imported shapes ---------------------------------------------------------------------
+  const [shapesVersion, setShapesVersion] = useState(0);
+  useEffect(() => {
+    const layer = layerRef.current;
+    if (!layer) return;
+    layer.set(shapes ?? []);
+    const v = viewRef.current;
+    if (v) layer.place((body, out) => v.bodyMatrix(body, out));
+    setShapesVersion((n) => n + 1);
+    ctxRef.current?.requestRender();
+  }, [shapes, view]);
+  useEffect(() => {
+    const layer = layerRef.current;
+    if (!layer) return;
+    layer.mark(shapeMark, readPalette().accent, (viewRef.current?.pointRadius ?? 4) * 0.8);
+    ctxRef.current?.requestRender();
+  }, [shapeMark, shapesVersion, themeVersion]);
+  useEffect(() => {
+    const canvas = ctxRef.current?.renderer.domElement;
+    if (canvas && !picking && canvas.style.cursor === 'crosshair') canvas.style.cursor = '';
+  }, [picking]);
 
   // ---- selection -------------------------------------------------------------------------
   useEffect(() => {
@@ -379,19 +434,38 @@ export function Viewport(props: ViewportProps): JSX.Element {
     const ctx = ctxRef.current;
     const v = viewRef.current;
     if (!ctx || !v) return;
-    const { center, radius } = v.bounds;
+    // the mechanism over its whole motion, and the imported shapes where they are now
+    const all = new THREE.Box3();
+    const hasShapes = layerRef.current?.bounds(all) ?? false;
+    const whole = v.bounds.clone();
+    if (hasShapes) {
+      const around = all.getBoundingSphere(new THREE.Sphere());
+      if (v.points.length === 0) whole.copy(around);
+      else {
+        const gapTo = whole.center.distanceTo(around.center);
+        if (gapTo + around.radius > whole.radius) {
+          // the smallest sphere around both
+          const reach = Math.max(whole.radius, around.radius, (gapTo + whole.radius + around.radius) / 2);
+          if (gapTo > 1e-9 && reach > Math.max(whole.radius, around.radius)) whole.center.lerp(around.center, (reach - whole.radius) / gapTo);
+          else if (around.radius > whole.radius) whole.center.copy(around.center);
+          whole.radius = reach;
+        }
+      }
+    }
+    const { center, radius } = whole;
+    const size = Math.max(v.diag, 2 * radius);
     const r = Math.max(radius, 1e-3);
     const vfov = THREE.MathUtils.degToRad(FOV);
     const hfov = 2 * Math.atan(Math.tan(vfov / 2) * ctx.camera.aspect);
     const dist = (r / Math.sin(Math.min(vfov, hfov) / 2)) * 1.18;
     const dir = new THREE.Vector3(1, -1.35, 0.85).normalize();
     ctx.camera.position.copy(center).addScaledVector(dir, dist);
-    ctx.camera.near = Math.max(dist / 1000, v.diag * 0.002);
-    ctx.camera.far = dist + v.diag * 60;
+    ctx.camera.near = Math.max(dist / 1000, size * 0.002);
+    ctx.camera.far = dist + size * 60;
     ctx.camera.updateProjectionMatrix();
     ctx.controls.target.copy(center);
-    ctx.controls.minDistance = v.diag * 0.02;
-    ctx.controls.maxDistance = v.diag * 25;
+    ctx.controls.minDistance = size * 0.02;
+    ctx.controls.maxDistance = size * 25;
     ctx.controls.update();
     ctx.requestRender();
   };

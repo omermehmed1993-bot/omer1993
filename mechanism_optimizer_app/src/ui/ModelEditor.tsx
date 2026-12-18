@@ -401,9 +401,12 @@ export function ModelEditor(props: {
   update: Update;
   selectedPoint: string | null;
   onSelectPoint: (id: string | null) => void;
+  /** Imported CAD shapes: how many there are, and the contents of their tab. */
+  shapeCount: number;
+  shapesTab: React.ReactNode;
 }) {
   const { model, update } = props;
-  const [tab, setTab] = useState<'points' | 'bodies' | 'joints' | 'links' | 'loads'>('points');
+  const [tab, setTab] = useState<'points' | 'bodies' | 'joints' | 'links' | 'loads' | 'shapes'>('points');
   const pointOptions: Option[] = model.points.map((p) => ({ value: p.id, label: p.name || '(unnamed)' }));
   const bodyOptions: Option[] = model.bodies.map((b) => ({ value: b.id, label: b.name || '(unnamed)' }));
   const firstMoving = model.bodies.find((b) => b.id !== GROUND)?.id ?? GROUND;
@@ -415,6 +418,7 @@ export function ModelEditor(props: {
     { id: 'joints', label: 'Joints', count: model.joints.length },
     { id: 'links', label: 'Rods and actuators', count: model.links.length },
     { id: 'loads', label: 'Loads', count: model.loads.length },
+    { id: 'shapes', label: 'CAD shapes', count: props.shapeCount },
   ] as const;
 
   return (
@@ -435,6 +439,7 @@ export function ModelEditor(props: {
       </div>
 
       <div className="tab-body">
+        {tab === 'shapes' && props.shapesTab}
         {tab === 'points' && (
           <>
             <p className="hint">

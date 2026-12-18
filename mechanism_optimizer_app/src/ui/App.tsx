@@ -1,17 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { PRESETS, runSweep, type Model, type Point } from '../core';
+import { PRESETS, featureAt, runSweep, type Model, type Point } from '../core';
 import { GROUND } from '../core';
+import { ExportDialog } from './ExportDialog';
 import { ModelEditor } from './ModelEditor';
 import { MotionPanel } from './MotionPanel';
 import { OptimizePanel } from './OptimizePanel';
 import { Viewport } from './Viewport';
 import { Pick } from './fields';
 import { fmt } from './format';
+import { ShapesPanel, type Picked } from './ShapesPanel';
+import { dropMeshesExcept, heldMesh, loadMesh } from './shapeStore';
+import type { ShapeMeta } from './shapes';
+import { readPalette } from './viewport/theme';
+import type { ShapeMark, ShownShape } from './viewport/shapes';
 
 export interface Saved {
   model: Model;
   presetId: string;
   baseline: Point[] | null;
+  /** Imported CAD shapes: their descriptions (the triangles are kept in the shape store). */
+  shapes?: ShapeMeta[];
 }
 
 const STORE_KEY = 'mechanism-optimizer-v1';
@@ -48,6 +56,14 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
   const [model, setModel] = useState<Model>(props.initial.model);
   const [presetId, setPresetId] = useState(props.initial.presetId);
   const [baseline, setBaseline] = useState<Point[] | null>(props.initial.baseline);
+  const [shapes, setShapes] = useState<ShapeMeta[]>(() => (Array.isArray(props.initial.shapes) ? props.initial.shapes : []));
+  /** Counts up when the triangles of stored shapes have been read, so the view draws them. */
+  const [meshVersion, setMeshVersion] = useState(0);
+  const [picking, setPicking] = useState(false);
+  const [picked, setPicked] = useState<Picked | null>(null);
+  const [exporting, setExporting] = useState(false);
+  /** A model opened from a file, so that Reset returns to it. */
+  const opened = useRef<Model | null>(null);
   const [fitNonce, setFitNonce] = useState(0);
   const [selectedPoint, setSelectedPoint] = useState<string | null>(null);
   const [stepIndex, setStepIndex] = useState(0);
@@ -71,8 +87,8 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
   const baselineResult = useMemo(() => (baselineModel ? runSweep(baselineModel) : null), [baselineModel]);
 
   // Keep what the viewer built: across a new version of the page and across visits.
-  const saved = useRef<Saved>({ model, presetId, baseline });
-  saved.current = { model, presetId, baseline };
+  const saved = useRef<Saved>({ model, presetId, baseline, shapes });
+  saved.current = { model, presetId, baseline, shapes };
   useEffect(() => props.onSnapshot(() => saved.current), []);
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -83,7 +99,52 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
       }
     }, 400);
     return () => window.clearTimeout(t);
-  }, [model, presetId, baseline]);
+  }, [model, presetId, baseline, shapes]);
+
+  // The triangles of the shapes kept from an earlier visit; what no shape refers to any more is cleared out.
+  useEffect(() => {
+    const ids = shapes.map((s) => s.id);
+    if (ids.length === 0) {
+      void dropMeshesExcept([]);
+      return;
+    }
+    let live = true;
+    void Promise.all(ids.map((id) => loadMesh(id))).then(() => {
+      if (live) setMeshVersion((n) => n + 1);
+      void dropMeshesExcept(ids);
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  // What the 3D view draws of the shapes: those shown, in the colour of their part.
+  const bodyKey = model.bodies.map((b) => b.id).join('|');
+  const shownShapes = useMemo<ShownShape[]>(() => {
+    const palette = readPalette();
+    const moving = model.bodies.filter((b) => b.id !== GROUND).map((b) => b.id);
+    const out: ShownShape[] = [];
+    for (const s of shapes) {
+      const mesh = heldMesh(s.id);
+      if (!mesh || !s.visible) continue;
+      const i = result.bodyIds.indexOf(s.body) >= 0 ? result.bodyIds.indexOf(s.body) : moving.indexOf(s.body);
+      // a shape whose part was deleted stands still, like one on Ground
+      const body = model.bodies.some((b) => b.id === s.body) ? s.body : GROUND;
+      out.push({ id: s.id, mesh, body, color: body === GROUND || i < 0 ? palette.ground : palette.bodies[i % palette.bodies.length] });
+    }
+    return out;
+  }, [shapes, meshVersion, bodyKey, result.bodyIds.join('|')]);
+  const shapeMark = useMemo<ShapeMark | null>(() => {
+    if (!picked || !shapes.some((s) => s.id === picked.hit.shape && s.visible)) return null;
+    const f = picked.feature;
+    return {
+      shape: picked.hit.shape,
+      triangles: f.triangles,
+      centre: f.centre,
+      clicked: picked.hit.point,
+      ...(f.kind === 'cylinder' ? { axis: f.axis, reach: Math.max(f.length / 2, f.radius) * 1.6 } : {}),
+    };
+  }, [picked, shapes]);
 
   // The undo offer lasts until the replacement model is edited.
   useEffect(() => {
@@ -117,11 +178,15 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
     return () => cancelAnimationFrame(raf);
   }, [playing, lastStep]);
 
-  const pristine = (id: string): Model => PRESETS.find((p) => p.id === id)?.make() ?? blankModel();
+  const pristine = (id: string): Model =>
+    id === 'file' && opened.current ? (JSON.parse(JSON.stringify(opened.current)) as Model) : (PRESETS.find((p) => p.id === id)?.make() ?? blankModel());
   const show = (next: Saved) => {
     setModel(next.model);
     setPresetId(next.presetId);
     setBaseline(next.baseline);
+    setShapes(next.shapes ?? []);
+    setPicked(null);
+    setPicking(false);
     setSelectedPoint(null);
     setStepIndex(0);
     setPlaying(false);
@@ -131,10 +196,17 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
   const loadPreset = (id: string) => {
     const next = pristine(id);
     // Keep what is replaced when it holds work: anything that differs from its untouched example.
-    const changed = JSON.stringify(model) !== JSON.stringify(pristine(presetId)) || baseline !== null;
-    setUndo(changed ? { model, presetId, baseline } : null);
+    const changed = JSON.stringify(model) !== JSON.stringify(pristine(presetId)) || baseline !== null || shapes.length > 0;
+    setUndo(changed ? { model, presetId, baseline, shapes } : null);
     undoFor.current = next;
-    show({ model: next, presetId: id, baseline: null });
+    // Reset keeps the imported shapes; another example starts without them.
+    show({ model: next, presetId: id, baseline: null, shapes: id === presetId ? shapes : [] });
+  };
+  const openModel = (next: Model) => {
+    opened.current = JSON.parse(JSON.stringify(next)) as Model;
+    setUndo({ model, presetId, baseline, shapes });
+    undoFor.current = next;
+    show({ model: next, presetId: 'file', baseline: null, shapes: [] });
   };
   const undoReplace = () => {
     if (!undo) return;
@@ -148,6 +220,7 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
   const presetOptions = [
     ...PRESETS.map((p) => ({ value: p.id, label: p.make().name })),
     { value: 'blank', label: 'Empty model' },
+    ...(presetId === 'file' ? [{ value: 'file', label: `${opened.current?.name || model.name || 'Model'} (opened file)` }] : []),
   ];
 
   return (
@@ -161,6 +234,9 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
           <Pick label="Example to start from" value={presetId} options={presetOptions} onChange={loadPreset} />
           <button type="button" className="button button-quiet" onClick={() => loadPreset(presetId)}>
             Reset
+          </button>
+          <button type="button" className="button" onClick={() => setExporting(true)}>
+            Export…
           </button>
           {undo && (
             <button
@@ -178,7 +254,30 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
 
       <main className="workspace">
         <section className="pane pane-left" aria-label="Model">
-          <ModelEditor model={model} update={(fn) => setModel(fn)} selectedPoint={selectedPoint} onSelectPoint={setSelectedPoint} />
+          <ModelEditor
+            model={model}
+            update={(fn) => setModel(fn)}
+            selectedPoint={selectedPoint}
+            onSelectPoint={setSelectedPoint}
+            shapeCount={shapes.length}
+            shapesTab={
+              <ShapesPanel
+                model={model}
+                update={(fn) => setModel(fn)}
+                shapes={shapes}
+                setShapes={(fn) => setShapes(fn)}
+                onImported={() => {
+                  setMeshVersion((n) => n + 1);
+                  setFitNonce((n) => n + 1);
+                }}
+                picking={picking}
+                onPicking={setPicking}
+                picked={picked}
+                onClearPicked={() => setPicked(null)}
+                onSelectPoint={setSelectedPoint}
+              />
+            }
+          />
         </section>
 
         <section className="stage" aria-label="3D view">
@@ -192,9 +291,19 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
               compare={baselineModel && baselineResult && baselineResult.steps.length > 0 ? { model: baselineModel, result: baselineResult } : null}
               variables={rightTab === 'optimize' ? model.optimization.variables : undefined}
               gapPair={rightTab === 'motion' ? gapPair : null}
+              shapes={shownShapes}
+              shapeMark={shapeMark}
+              onShapeHit={
+                picking
+                  ? (hit) => {
+                      const mesh = heldMesh(hit.shape);
+                      if (mesh) setPicked({ hit, feature: featureAt(mesh, hit.triangle) });
+                    }
+                  : null
+              }
               fitKey={`${presetId}:${fitNonce}`}
             />
-            {model.points.length === 0 && (
+            {model.points.length === 0 && shownShapes.length === 0 && (
               <div className="stage-empty">
                 <p>Add points on the left, then bodies and the joints between them.</p>
               </div>
@@ -276,6 +385,7 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
           )}
         </section>
       </main>
+      {exporting && <ExportDialog model={model} shapeCount={shapes.length} onOpen={openModel} onClose={() => setExporting(false)} />}
     </div>
   );
 }

@@ -5,8 +5,10 @@ points, bodies, joints, rods, actuators and loads. The tool moves it through a
 range of motion, reports the actuator forces and joint reactions at every
 position, and then moves chosen points inside bounds to improve a force.
 
-This is a first prototype. It has no CAD import or export yet: points are typed
-in.
+Points can be typed in or picked on a CAD shape: STEP, STL and OBJ files are
+read in the page, shown on the parts they belong to and used for the mass,
+centre of mass and inertia of a part. The mechanism can be written out as a
+MuJoCo (MJCF) or URDF file for a simulation with contact.
 
 ## Run it
 
@@ -22,8 +24,14 @@ Other commands:
 
 | Command | Does |
 | --- | --- |
-| `npm test` | runs the solver tests |
-| `npm run build` | type-checks and writes one self-contained `dist/index.html` |
+| `npm test` | runs the tests |
+| `npm run build` | type-checks and writes `dist/index.html` (the whole tool in one file) and `dist/occt/` (the STEP reader) |
+| `npm run preview` | serves `dist/` on a local address |
+
+`dist/index.html` opens straight from disk. Reading STEP files is the one
+thing that needs the page to be served (`npm run dev` or `npm run preview`),
+because the STEP reader is a separate 7.6 MB file that the page fetches the
+first time a STEP file is opened. STL and OBJ files are read without it.
 
 ## How a model is described
 
@@ -93,6 +101,53 @@ and ending at rest. Without one the motion is taken as slow.
   hinge to a ball or slide-and-turn joint removes the repeat without changing
   the motion, that change is offered.
 
+## CAD shapes
+
+The **CAD shapes** tab of the model editor reads STEP (`.step`, `.stp`), STL
+and OBJ files. Nothing is uploaded: the files are read in the browser.
+
+- **Reading**: each solid of a STEP file, or each STL or OBJ file, becomes one
+  shape. A shape moves with one part; by default a new part is made and named
+  after it. STL and OBJ files carry no unit, so the unit is asked for (mm, cm,
+  m or inch); STEP files state their own. The file's coordinates are taken as
+  the drawn pose, so export the parts from the assembly in their assembled
+  position.
+- **Points from a shape**: with "Pick a face in the 3D view" on, a click on a
+  shape names what is under it: a round face (hole or pin) with its diameter,
+  length, axis and centre, a flat face with its middle, or a ball with its
+  centre. One button adds a point there; for a round face another adds the
+  point and a hinge about its axis. The point clicked and the nearest corner
+  are offered as well.
+- **Mass from the shapes**: a closed shape has a volume, so a density (steel,
+  aluminium, titanium, plastics, or a typed value) gives its mass, centre of
+  mass and all six inertia values. "Use this mass" writes them to the part and
+  adds its centre-of-mass point; several shapes on one part are added up about
+  their common centre. A shape with open edges has no volume and is left out,
+  with the number of open edges shown.
+- **Storage**: the shapes are kept in the browser's own storage next to the
+  model and come back on reload. They are not part of the model file.
+
+## Export
+
+**Export…** in the top bar writes the mechanism as
+
+| Format | Use |
+| --- | --- |
+| MuJoCo (MJCF) | simulation with contact, gravity and motors in MuJoCo |
+| URDF | ROS, MoveIt and other robot tools |
+| Model file (JSON) | this tool's own description, to keep or pass on; "Open a model file" reads it back |
+
+Lengths are written in metres. Parts become bodies with their mass, centre of
+mass and inertia, hinges and sliders become joints, and closed chains, rods and
+ball joints become equality constraints and tendons in MJCF. URDF can only
+describe a tree, so a mechanism with a closed chain is cut and the cut joints
+are listed in the notes under the text, as is every other thing the format
+cannot say. A part without a mass gets a 1 g stand-in so the file loads; give
+the parts real masses (from the shapes or typed) before running it over time.
+Parts with a bar radius are written as round bars that collide with each
+other; the CAD shapes themselves are not written. Joint friction and the
+duration of the motion are not exported.
+
 ## Layout of the code
 
 | Path | Contents |
@@ -103,8 +158,15 @@ and ending at rest. Without one the motion is taken as slow.
 | `src/core/dynamics.ts` | motion over time, mass properties, inertial loads, friction losses |
 | `src/core/confidence.ts` | repeated searches with the list of distinct optima, tolerance study |
 | `src/core/clearance.ts` | bars of each part, distance between bars, smallest clearance over the motion |
+| `src/core/mesh.ts` | STL and OBJ reading, volume, centre and inertia of a closed shape, the feature under a picked triangle |
+| `src/core/step.ts` | STEP reading through `occt-import-js` |
+| `src/core/export.ts` | MuJoCo (MJCF) and URDF writers |
 | `src/core/presets.ts` | six example mechanisms |
 | `src/ui/` | React interface: model tables, 3D view, chart, panels |
+| `src/ui/ShapesPanel.tsx`, `src/ui/shapes.ts`, `src/ui/shapeStore.ts`, `src/ui/importShapes.ts` | the CAD shapes tab, mass from shapes, storage in the browser, file reading |
+| `src/ui/ExportDialog.tsx` | the export and open dialog |
+| `scripts/copy-step-reader.mjs` | copies the STEP reader from `node_modules` to `public/occt/` |
+| `tools/check_export.py` | loads exported files in MuJoCo and compares them with the solver |
 | `tests/core.test.ts` | solver tests |
 | `tests/complex.test.ts` | many-part mechanisms against physical laws and closed forms |
 | `tests/random.test.ts` | 120 generated mechanisms against the same laws |
@@ -113,6 +175,8 @@ and ending at rest. Without one the motion is taken as slow.
 | `tests/clearance.test.ts` | clearance between parts against hand calculations |
 | `tests/step3.test.ts` | repeated searches and the tolerance study against known answers |
 | `tests/dynamics.test.ts`, `tests/step4.test.ts` | inertial forces and joint friction against textbook formulas |
+| `tests/mesh.test.ts`, `tests/step-import.test.ts`, `tests/shapes-ui.test.ts` | shape reading, mass properties and picked features against solids with known answers |
+| `tests/export.test.ts` | the MJCF and URDF writers |
 | `tests/models.ts`, `tests/invariants.ts` | test mechanisms and the independent checks |
 
 The core has no browser dependencies and can be used from a script:
@@ -212,6 +276,22 @@ arm (coefficient × pin radius × load), a block pushed up a slope
 (W sin a ± μ W cos a) and the arm example (friction torque over the actuator's
 lever arm). `tests/dynamics.test.ts` covers the building blocks.
 
+The shape reading is checked on solids with known answers: boxes, cylinders,
+spheres and hollow parts for volume, centre and inertia (text and binary STL,
+OBJ with quads and several objects, shifted and rotated copies), and a STEP
+file of a plate with two holes and a pin, made in a CAD kernel, where the
+volume, the centre and both holes (position, diameter, length, axis) must come
+out as drawn. `tests/shapes-ui.test.ts` follows the path the page takes: mass
+from a density, two shapes on one part by the parallel-axis rule, and a hinge
+placed on a picked hole.
+
+The export is checked in MuJoCo itself. `tools/check_export.py` loads the MJCF
+of every example and test mechanism, moves it through the same positions as the
+solver and compares the place of every point (they agree to about 5e-8 mm) and
+the actuator forces that hold it still (to about 5e-11 of the load). It needs
+Python with `mujoco`; set `EXPORT_DIR` when running the tests to write the
+files it reads.
+
 ### Conventions worth knowing
 
 - The range of motion is walked from the drawn position outwards in both
@@ -297,11 +377,25 @@ lever arm). `tests/dynamics.test.ts` covers the building blocks.
   first order. It suits coefficients up to about 0.2. It leaves out the edge
   loads of a joint that also carries a moment, seals and viscous drag, and it
   is only given when a single actuator or motor does the moving.
-- The clearance check sees round bars, not the real shape of a part. It finds
-  a link folding onto its neighbour or an actuator running into an arm; it
-  does not replace an interference check in CAD. Plates, housings and covers
-  have to be approximated by bars, and parts do not push each other away when
-  they touch (there is no contact force).
+- The clearance check sees round bars, not the real shape of a part, also when
+  a CAD shape is loaded for it. It finds a link folding onto its neighbour or
+  an actuator running into an arm; it does not replace an interference check
+  in CAD. Plates, housings and covers have to be approximated by bars, and
+  parts do not push each other away when they touch (there is no contact
+  force). For contact, export to MuJoCo.
+- CAD shapes are read as triangles. A round face is recognised from its
+  triangles, so its diameter and centre are as good as the mesh: exact to a
+  few thousandths of a millimetre for STEP files, coarser for a rough STL.
+  Volumes of round parts come out slightly small for the same reason (0.01 %
+  on the test plate). Assembly structure, colours and mates in a STEP file are
+  not used: joints are still defined here.
+- Shapes stay in the browser they were loaded in. The model file and the
+  exported MJCF and URDF files do not contain them.
+- The exported files are checked in MuJoCo for positions and holding forces.
+  Contact in the simulator is between the round bars of the parts, not their
+  CAD shapes. Friction and the duration of the motion are not exported, and a
+  simulation over time has not been compared with the forces of acceleration
+  worked out here. The notes in the export dialog say what was left out.
 - Travel stops apply to hinges, sliders and actuators; ball and slide-and-turn
   joints have none.
 - One quantity is moved through its range at a time.
