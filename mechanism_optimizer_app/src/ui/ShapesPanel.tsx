@@ -1,12 +1,12 @@
 // The Shapes tab: CAD files read into shapes that move with the parts, mass
 // taken from them, and points placed on their holes, pins and faces.
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { GROUND, nearestVertex, type Feature, type Model, type Vec3 } from '../core';
 import { Check, Num, Pick, RemoveButton, Text, type Option } from './fields';
 import { fmt, uid } from './format';
 import { UNIT_SCALE, readShapeFile, type FileUnit } from './importShapes';
 import { dropMesh, heldMesh, storeMesh } from './shapeStore';
-import { MATERIALS, bodyMassFromShapes, describeShape, featureText, newShapeId, shapeMass, withHinge, withMassFromShapes, withPoint, type ShapeMeta } from './shapes';
+import { MATERIALS, bodyMassFromShapes, describeShape, featureText, freeBodyName, hasMass, massInUse, newShapeId, shapeMass, withHinge, withMassFromShapes, withPoint, type ShapeMeta } from './shapes';
 import type { ShapeHit } from './viewport/shapes';
 
 /** A face picked on a shape in the 3D view. */
@@ -63,14 +63,16 @@ export function ShapesPanel(props: {
           let body = target;
           if (body === NEW_PART || !next.bodies.some((b) => b.id === body)) {
             body = uid('b', next.bodies.map((b) => b.id));
-            next = { ...next, bodies: [...next.bodies, { id: body, name: mesh.name, mass: 0 }] };
+            next = { ...next, bodies: [...next.bodies, { id: body, name: freeBodyName(next, mesh.name), mass: 0 }] };
           }
           const id = newShapeId();
           await storeMesh(id, mesh);
           added.push(describeShape(id, mesh, body, 2700));
         }
       } catch (e) {
-        problems.push(e instanceof Error ? e.message : `"${file.name}" could not be read.`);
+        const why = e instanceof Error ? e.message.replace(/\.$/, '') : 'It could not be read';
+        // every message names its file: several are read at once
+        problems.push(why.includes(file.name) || /STEP reader|STEP files can only/.test(why) ? `${why}.` : `${file.name}: ${why}.`);
       }
     }
     setBusy('');
@@ -79,15 +81,53 @@ export function ShapesPanel(props: {
     const withBodies = next;
     if (withBodies !== model) props.update((m) => ({ ...m, bodies: [...m.bodies, ...withBodies.bodies.filter((b) => !m.bodies.some((x) => x.id === b.id))] }));
     props.setShapes((all) => [...all, ...added]);
-    setDone(`${added.length} shape${added.length === 1 ? '' : 's'} added: ${added.map((s) => s.name).join(', ')}.`);
+    const open = added.filter((s) => !s.closed);
+    setDone(
+      `${added.length} shape${added.length === 1 ? '' : 's'} added: ${added.map((s) => s.name).join(', ')}.` +
+        (open.length > 0 ? ` Not a closed solid, so without mass: ${open.map((s) => s.name).join(', ')} (the file may be damaged, or hold surfaces only).` : ''),
+    );
     props.onImported();
   };
 
+  /** Said when a shape leaves a part whose mass was taken from its shapes: the part keeps that mass. */
+  const massStays = (s: ShapeMeta): string => {
+    const body = model.bodies.find((b) => b.id === s.body);
+    if (!body || body.id === GROUND || !hasMass(s) || !massInUse(model, shapes, body.id)) return '';
+    return `"${body.name}" keeps the mass, centre of mass and inertia that were taken with "${s.name}" on it (${massText(body.mass)}). ${
+      shapes.some((x) => x.id !== s.id && x.body === body.id && hasMass(x)) ? 'Use the mass of its remaining shapes below' : 'Change them under Bodies'
+    } if that is no longer right.`;
+  };
   const remove = (s: ShapeMeta) => {
+    setDone(massStays(s));
     void dropMesh(s.id);
     props.setShapes((all) => all.filter((x) => x.id !== s.id));
     if (props.picked?.hit.shape === s.id) props.onClearPicked();
   };
+  const move = (s: ShapeMeta, body: string) => {
+    setDone(massStays(s));
+    edit(s.id, (x) => ({ ...x, body }));
+  };
+
+  // Escape leaves picking, wherever the keyboard is.
+  useEffect(() => {
+    if (!props.picking) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') props.onPicking(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [props.picking]);
+  // On a narrow screen the 3D view and this panel are a long way apart: go to the view to pick, and
+  // come back to what was picked.
+  const pickedCard = useRef<HTMLDivElement>(null);
+  const stacked = () => window.matchMedia('(max-width: 1100px)').matches;
+  const startPicking = (on: boolean) => {
+    props.onPicking(on);
+    if (on && stacked()) document.querySelector('.stage-view')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+  useEffect(() => {
+    if (props.picked && stacked()) pickedCard.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [props.picked]);
 
   // ---- points from the picked face ----
   const picked = props.picked;
@@ -107,7 +147,7 @@ export function ShapesPanel(props: {
     <>
       <p className="hint">
         Read the parts of your CAD model to see them move, to take their mass and to place points exactly on holes, pins
-        and faces. A STEP file keeps the names and places of an assembly. The shapes are drawn in the position the
+        and faces. A STEP file keeps the part names and places of an assembly. The shapes are drawn in the position the
         mechanism is drawn in.
       </p>
       <div className="field-row">
@@ -177,7 +217,7 @@ export function ShapesPanel(props: {
                 </div>
                 <div className="field-row">
                   <span className="field-label">Moves with</span>
-                  <Pick label={`${s.name} moves with`} className="grow" value={s.body} options={bodyOptions} onChange={(body) => edit(s.id, (x) => ({ ...x, body }))} />
+                  <Pick label={`${s.name} moves with`} className="grow" value={s.body} options={bodyOptions} onChange={(body) => move(s, body)} />
                   <Check checked={s.visible} onChange={(visible) => edit(s.id, (x) => ({ ...x, visible }))}>
                     Show
                   </Check>
@@ -198,10 +238,13 @@ export function ShapesPanel(props: {
                   {s.size.map((v) => fmt(v)).join(' × ')} mm, {volumeText(s.volume)}, {massText(shapeMass(s).mass)} at this density,{' '}
                   {s.triangles.toLocaleString('en-US').replace(/,/g, '\u202f')} triangles.
                 </p>
+                {!model.bodies.some((b) => b.id === s.body) && (
+                  <p className="issue">The part this shape moved with is no longer in the model, so it stands still. Choose the part it belongs to.</p>
+                )}
                 {!s.closed && (
                   <p className="issue">
-                    This surface is not closed ({s.openEdges} open edge{s.openEdges === 1 ? '' : 's'}), so its volume and mass are not
-                    reliable. Export it from CAD as a solid.
+                    This surface is not closed ({s.openEdges} open edge{s.openEdges === 1 ? '' : 's'}), so it encloses no volume: the
+                    volume and mass above are not real and are not used for the mass of the part. Export it from CAD as a solid.
                   </p>
                 )}
                 {!known && (
@@ -227,14 +270,14 @@ export function ShapesPanel(props: {
             {moving.map((b) => {
               const got = bodyMassFromShapes(shapes, b.id);
               const count = shapes.filter((s) => s.body === b.id).length;
-              const open = shapes.some((s) => s.body === b.id && !s.closed);
-              const inUse = !!got && Math.abs(b.mass - got.mass) <= 1e-5 * got.mass && b.com?.startsWith('com_') === true && (b.inertia?.length ?? 0) >= 3;
+              const open = shapes.filter((s) => s.body === b.id && !s.closed).length;
+              const inUse = massInUse(model, shapes, b.id);
               return (
                 <li key={b.id} className="field-row">
                   <span className="grow">
                     <strong>{b.name}</strong>: {count} shape{count === 1 ? '' : 's'}, {got ? massText(got.mass) : 'no mass'}
                     {got ? ` (now ${b.mass > 0 ? massText(b.mass) : 'no mass'})` : ''}
-                    {open ? ', surface not closed' : ''}
+                    {open > 0 ? `; ${open === count ? (count === 1 ? 'it is' : 'they are') : `${open} of them ${open === 1 ? 'is' : 'are'}`} not closed and left out` : ''}
                   </span>
                   <button type="button" className="button" disabled={!got || inUse} onClick={() => props.update((m) => withMassFromShapes(m, shapes, b.id))}>
                     {inUse ? 'In use' : 'Use this mass'}
@@ -250,7 +293,7 @@ export function ShapesPanel(props: {
         <section className="block">
           <h2>Points on a shape</h2>
           <div className="field-row">
-            <button type="button" className={props.picking ? 'button button-primary' : 'button'} aria-pressed={props.picking} onClick={() => props.onPicking(!props.picking)}>
+            <button type="button" className={props.picking ? 'button button-primary' : 'button'} aria-pressed={props.picking} onClick={() => startPicking(!props.picking)}>
               {props.picking ? 'Picking faces: click a shape' : 'Pick a face in the 3D view'}
             </button>
             {props.picking && (
@@ -261,10 +304,11 @@ export function ShapesPanel(props: {
           </div>
           <p className="hint">
             Click a hole, a pin or a flat face of a shape. The tool finds its centre and axis, and a point can be placed there
-            exactly. Points are given for the drawn position, whichever position is shown.
+            exactly. Points are given for the drawn position, whichever position is shown. Escape stops picking. Faces are
+            exact for STEP files; an STL or OBJ file has only triangles, so check the diameter it reports.
           </p>
           {picked && pickedShape && (
-            <div className="card" aria-label="Picked face">
+            <div className="card" aria-label="Picked face" ref={pickedCard}>
               <p className="now">
                 <strong>{pickedShape.name}</strong>: {featureText(picked.feature)}.
               </p>

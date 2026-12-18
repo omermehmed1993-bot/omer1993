@@ -143,6 +143,9 @@ function lengthStops(l: Model['links'][number]): { min?: number; max?: number } 
   return min === undefined && max === undefined ? null : { min, max };
 }
 
+/** The most steps a range of motion is worked out in. */
+export const MAX_STEPS = 720;
+
 export function validateModel(model: Model): Issue[] {
   const issues: Issue[] = [];
   const err = (message: string) => issues.push({ level: 'error', message });
@@ -304,6 +307,8 @@ export function validateModel(model: Model): Issue[] {
   }
   if (!(model.sweep.steps >= 1) || !Number.isFinite(model.sweep.from) || !Number.isFinite(model.sweep.to)) {
     err('The range of motion needs a start, an end and at least one step.');
+  } else if (model.sweep.steps > MAX_STEPS) {
+    err(`The range of motion can have at most ${MAX_STEPS} steps.`);
   }
   return issues;
 }

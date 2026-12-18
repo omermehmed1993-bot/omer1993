@@ -123,7 +123,18 @@ export function parseSTL(data: ArrayBuffer, name?: string): Mesh {
   for (let m = re.exec(text); m !== null; m = re.exec(text)) {
     values.push(parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]));
   }
+  // Corner lines that the pattern above did not take have numbers it cannot read.
+  const corners = (text.match(/\bvertex\b/gi) ?? []).length;
+  if (corners > values.length / 3) {
+    const bad = corners - values.length / 3;
+    // a single one at the very end of a file that never closes its solid is a file that was cut off
+    if (bad === 1 && !/\bendsolid\b/i.test(text) && !/\n/.test(text.slice(text.search(/vertex(?![\s\S]*vertex)/i)).trimEnd())) throw new Error('The STL file is cut short');
+    throw new Error(`${bad} corner line${bad === 1 ? '' : 's'} of the STL file ${bad === 1 ? 'has' : 'have'} numbers that cannot be read (a decimal comma or "nan", for example)`);
+  }
   if (values.length === 0) {
+    const b = new Uint8Array(data, 0, Math.min(4, bytes));
+    const wide = bytes >= 4 && ((b[0] === 0xff && b[1] === 0xfe) || (b[0] === 0xfe && b[1] === 0xff) || (b[1] === 0 && b[3] === 0 && b[0] !== 0) || (b[0] === 0 && b[2] === 0 && b[1] !== 0));
+    if (wide) throw new Error('The STL file is saved as UTF-16 text; save it as plain text (ASCII or UTF-8) or as a binary STL');
     // No ASCII facets. Maybe a binary file with trailing bytes, or one that is cut short.
     if (declared > 0 && 84 + 50 * declared < bytes) return readBinary(declared);
     if (declared > 0 && declared < 50_000_000 && !/^\s*solid\s[\s\S]*facet/i.test(text)) {
@@ -142,8 +153,91 @@ export function parseSTL(data: ArrayBuffer, name?: string): Mesh {
 // ---------------------------------------------------------------------------
 
 /**
+ * Splits a polygon, given by its vertex numbers in order, into triangles that lie inside it. Ears are cut
+ * in the polygon's own plane (its Newell normal), which is right for a polygon with notches as well; a fan
+ * from the first corner would cover area outside such a polygon.
+ */
+function triangulate(ids: number[], V: number[], out: number[]): void {
+  const n = ids.length;
+  if (n < 3) return;
+  if (n === 3) {
+    out.push(ids[0], ids[1], ids[2]);
+    return;
+  }
+  let nx = 0;
+  let ny = 0;
+  let nz = 0;
+  for (let i = 0; i < n; i++) {
+    const a = 3 * ids[i];
+    const b = 3 * ids[(i + 1) % n];
+    nx += (V[a + 1] - V[b + 1]) * (V[a + 2] + V[b + 2]);
+    ny += (V[a + 2] - V[b + 2]) * (V[a] + V[b]);
+    nz += (V[a] - V[b]) * (V[a + 1] + V[b + 1]);
+  }
+  const len = Math.hypot(nx, ny, nz);
+  const rest: number[] = [];
+  for (let i = 0; i < n; i++) rest.push(i);
+  if (len > 0) {
+    nx /= len;
+    ny /= len;
+    nz /= len;
+    // two directions in the plane, so that the outline runs anticlockwise
+    const h: Vec3 = Math.abs(nx) < 0.9 ? [1, 0, 0] : [0, 1, 0];
+    let ux = ny * h[2] - nz * h[1];
+    let uy = nz * h[0] - nx * h[2];
+    let uz = nx * h[1] - ny * h[0];
+    const ul = Math.hypot(ux, uy, uz);
+    ux /= ul;
+    uy /= ul;
+    uz /= ul;
+    const wx = ny * uz - nz * uy;
+    const wy = nz * ux - nx * uz;
+    const wz = nx * uy - ny * ux;
+    const x: number[] = [];
+    const y: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const a = 3 * ids[i];
+      x.push(V[a] * ux + V[a + 1] * uy + V[a + 2] * uz);
+      y.push(V[a] * wx + V[a + 1] * wy + V[a + 2] * wz);
+    }
+    const side = (a: number, b: number, c: number) => (x[b] - x[a]) * (y[c] - y[a]) - (y[b] - y[a]) * (x[c] - x[a]);
+    // a polygon without a notch is a fan from its first corner
+    let convex = true;
+    for (let i = 0; convex && i < n; i++) if (side((i + n - 1) % n, i, (i + 1) % n) < 0) convex = false;
+    let guard = convex ? 0 : n * n;
+    while (rest.length > 3 && guard-- > 0) {
+      let cut = false;
+      for (let k = 0; k < rest.length; k++) {
+        const a = rest[(k + rest.length - 1) % rest.length];
+        const b = rest[k];
+        const c = rest[(k + 1) % rest.length];
+        const turn = side(a, b, c);
+        if (!(turn > 0)) continue; // a notch or a straight corner is not an ear
+        let empty = true;
+        for (const j of rest) {
+          if (j === a || j === b || j === c) continue;
+          if (side(a, b, j) > 0 && side(b, c, j) > 0 && side(c, a, j) > 0) {
+            empty = false;
+            break;
+          }
+        }
+        if (!empty) continue;
+        out.push(ids[a], ids[b], ids[c]);
+        rest.splice(k, 1);
+        cut = true;
+        break;
+      }
+      if (!cut) break;
+    }
+  }
+  // what is left (a triangle, or an outline without area) as a fan
+  for (let k = 1; k + 1 < rest.length; k++) out.push(ids[rest[0]], ids[rest[k]], ids[rest[k + 1]]);
+}
+
+/**
  * Wavefront OBJ text: one mesh per `o` or `g` block that has faces (a file without blocks gives one mesh).
- * Polygons are split into triangles (fan). Negative (relative) indices are supported. Only `v` and `f`
+ * Polygons are split into triangles inside their own outline, so one with a notch is covered correctly.
+ * Negative (relative) indices are supported. Only `v` and `f`
  * matter; other lines are ignored. Vertices are not merged; each mesh holds only the vertices it uses.
  */
 export function parseOBJ(text: string, name?: string): Mesh[] {
@@ -191,7 +285,7 @@ export function parseOBJ(text: string, name?: string): Mesh[] {
         }
         ids.push(idx);
       }
-      for (let k = 1; k + 1 < ids.length; k++) cur.tris.push(ids[0], ids[k], ids[k + 1]);
+      triangulate(ids, vertices, cur.tris);
     }
   }
   const meshes: Mesh[] = [];
@@ -348,12 +442,22 @@ export interface MeshProperties {
   closed: boolean;
   /** Number of edges that are not shared by exactly two triangles. */
   openEdges: number;
+  /** Number of separate pieces (sets of triangles joined through shared vertices). */
+  pieces: number;
 }
+
+// Three skew directions for telling whether a point lies inside a closed piece.
+const RAYS: Vec3[] = [
+  [0.5377, 0.2183, 0.8143],
+  [-0.3391, 0.8672, 0.3648],
+  [0.7411, -0.6093, 0.2817],
+];
 
 /**
  * Area, volume, centroid and inertia of the volume enclosed by the mesh. The volume is the sum of signed
  * tetrahedra between each triangle and the centre of the bounding box (exact polynomial integration of
- * 1, x and x_i x_j over each tetrahedron); the sign is flipped when the mesh is wound inwards.
+ * 1, x and x_i x_j over each tetrahedron); the sign is flipped when the mesh is wound inwards, for each
+ * separate closed piece on its own, and a piece inside another counts as a cavity.
  * Accumulation is in doubles; the achievable accuracy is set by the float32 vertex positions.
  */
 export function meshProperties(mesh: Mesh): MeshProperties {
@@ -365,17 +469,45 @@ export function meshProperties(mesh: Mesh): MeshProperties {
   const oy = (bounds.min[1] + bounds.max[1]) / 2;
   const oz = (bounds.min[2] + bounds.max[2]) / 2;
 
+  // Separate pieces: triangles that share a vertex, directly or through others.
+  const nV = P.length / 3;
+  const parent = new Int32Array(nV);
+  for (let v = 0; v < nV; v++) parent[v] = v;
+  const find = (v: number): number => {
+    while (parent[v] !== v) {
+      parent[v] = parent[parent[v]];
+      v = parent[v];
+    }
+    return v;
+  };
+  for (let t = 0; t < nT; t++) {
+    const r0 = find(I[3 * t]);
+    const r1 = find(I[3 * t + 1]);
+    const r2 = find(I[3 * t + 2]);
+    if (r1 !== r0) parent[r1] = r0;
+    if (r2 !== r0) parent[find(r2)] = r0;
+  }
+  const pieceOfRoot = new Map<number, number>();
+  const piece = new Int32Array(nT);
+  for (let t = 0; t < nT; t++) {
+    const r = find(I[3 * t]);
+    let k = pieceOfRoot.get(r);
+    if (k === undefined) {
+      k = pieceOfRoot.size;
+      pieceOfRoot.set(r, k);
+    }
+    piece[t] = k;
+  }
+  const nPieces = pieceOfRoot.size;
+
+  // Per piece: 6 * signed volume, 24 * first moments (3), 120 * second moments (6), then its box (6).
+  const W = 16;
+  const acc = new Float64Array(nPieces * W);
+  for (let k = 0; k < nPieces; k++) {
+    acc[k * W + 10] = acc[k * W + 11] = acc[k * W + 12] = Infinity;
+    acc[k * W + 13] = acc[k * W + 14] = acc[k * W + 15] = -Infinity;
+  }
   let area = 0;
-  let det6 = 0; // 6 * signed volume
-  let fx = 0;
-  let fy = 0;
-  let fz = 0; // 24 * first moments
-  let mxx = 0;
-  let myy = 0;
-  let mzz = 0;
-  let mxy = 0;
-  let mxz = 0;
-  let myz = 0; // 120 * second moments
   for (let t = 0; t < nT; t++) {
     const i0 = 3 * I[3 * t];
     const i1 = 3 * I[3 * t + 1];
@@ -405,39 +537,27 @@ export function meshProperties(mesh: Mesh): MeshProperties {
     const sx = ax + bx + cx;
     const sy = ay + by + cy;
     const sz = az + bz + cz;
-    det6 += det;
-    fx += det * sx;
-    fy += det * sy;
-    fz += det * sz;
+    const o = piece[t] * W;
+    acc[o] += det;
+    acc[o + 1] += det * sx;
+    acc[o + 2] += det * sy;
+    acc[o + 3] += det * sz;
     // integral of x_i x_j = V / 20 * (sum v_i v_j + S_i S_j), vertex 0 at the origin
-    mxx += det * (ax * ax + bx * bx + cx * cx + sx * sx);
-    myy += det * (ay * ay + by * by + cy * cy + sy * sy);
-    mzz += det * (az * az + bz * bz + cz * cz + sz * sz);
-    mxy += det * (ax * ay + bx * by + cx * cy + sx * sy);
-    mxz += det * (ax * az + bx * bz + cx * cz + sx * sz);
-    myz += det * (ay * az + by * bz + cy * cz + sy * sz);
-  }
-  const sign = det6 < 0 ? -1 : 1;
-  const volume = (sign * det6) / 6;
-  let centroid: Vec3 = [ox, oy, oz];
-  let inertia: MeshProperties['inertia'] = [0, 0, 0, 0, 0, 0];
-  if (volume > 0) {
-    const gx = (sign * fx) / 24 / volume;
-    const gy = (sign * fy) / 24 / volume;
-    const gz = (sign * fz) / 24 / volume;
-    centroid = [ox + gx, oy + gy, oz + gz];
-    // second moments about the centroid
-    const qxx = (sign * mxx) / 120 - volume * gx * gx;
-    const qyy = (sign * myy) / 120 - volume * gy * gy;
-    const qzz = (sign * mzz) / 120 - volume * gz * gz;
-    const qxy = (sign * mxy) / 120 - volume * gx * gy;
-    const qxz = (sign * mxz) / 120 - volume * gx * gz;
-    const qyz = (sign * myz) / 120 - volume * gy * gz;
-    inertia = [qyy + qzz, qxx + qzz, qxx + qyy, -qxy, -qxz, -qyz];
+    acc[o + 4] += det * (ax * ax + bx * bx + cx * cx + sx * sx);
+    acc[o + 5] += det * (ay * ay + by * by + cy * cy + sy * sy);
+    acc[o + 6] += det * (az * az + bz * bz + cz * cz + sz * sz);
+    acc[o + 7] += det * (ax * ay + bx * by + cx * cy + sx * sy);
+    acc[o + 8] += det * (ax * az + bx * bz + cx * cz + sx * sz);
+    acc[o + 9] += det * (ay * az + by * bz + cy * cz + sy * sz);
+    acc[o + 10] = Math.min(acc[o + 10], ax, bx, cx);
+    acc[o + 11] = Math.min(acc[o + 11], ay, by, cy);
+    acc[o + 12] = Math.min(acc[o + 12], az, bz, cz);
+    acc[o + 13] = Math.max(acc[o + 13], ax, bx, cx);
+    acc[o + 14] = Math.max(acc[o + 14], ay, by, cy);
+    acc[o + 15] = Math.max(acc[o + 15], az, bz, cz);
   }
 
   // Edge check. Each directed edge becomes key*2 + direction; after sorting, equal keys are adjacent.
-  const nV = P.length / 3;
   const edges = new Float64Array(3 * nT);
   let ne = 0;
   for (let t = 0; t < nT; t++) {
@@ -461,6 +581,116 @@ export function meshProperties(mesh: Mesh): MeshProperties {
     if (!(j - i === 2 && dirSum === 1)) openEdges++;
     i = j;
   }
+  const closed = openEdges === 0 && nT > 0;
+
+  // The sign each piece counts with. One piece, or an open surface: the whole mesh is turned so that its
+  // volume is positive. Several closed pieces: each is turned on its own, so that a file holding solids
+  // wound both ways (mirrored copies are often written inside out) still adds them up. A piece that lies
+  // inside another one is a cavity of it and is taken off; a piece inside a cavity is a solid again.
+  const factor = new Float64Array(nPieces);
+  let whole = 0;
+  for (let k = 0; k < nPieces; k++) whole += acc[k * W];
+  factor.fill(whole < 0 ? -1 : 1);
+  if (closed && nPieces > 1) {
+    let budget = 60_000_000; // triangle tests; beyond this the pieces are taken as lying side by side
+    const inside = (a: number, b: number): boolean => {
+      // a corner of piece a, and rays from it in three skew directions against the triangles of piece b
+      let t0 = 0;
+      while (piece[t0] !== a) t0++;
+      const px = P[3 * I[3 * t0]] - ox;
+      const py = P[3 * I[3 * t0] + 1] - oy;
+      const pz = P[3 * I[3 * t0] + 2] - oz;
+      let votes = 0;
+      for (const d of RAYS) {
+        let hits = 0;
+        for (let t = 0; t < nT; t++) {
+          if (piece[t] !== b) continue;
+          const i0 = 3 * I[3 * t];
+          const i1 = 3 * I[3 * t + 1];
+          const i2 = 3 * I[3 * t + 2];
+          const e1x = P[i1] - P[i0];
+          const e1y = P[i1 + 1] - P[i0 + 1];
+          const e1z = P[i1 + 2] - P[i0 + 2];
+          const e2x = P[i2] - P[i0];
+          const e2y = P[i2 + 1] - P[i0 + 1];
+          const e2z = P[i2 + 2] - P[i0 + 2];
+          const hx = d[1] * e2z - d[2] * e2y;
+          const hy = d[2] * e2x - d[0] * e2z;
+          const hz = d[0] * e2y - d[1] * e2x;
+          const det = e1x * hx + e1y * hy + e1z * hz;
+          if (det === 0) continue;
+          const sx = px - (P[i0] - ox);
+          const sy = py - (P[i0 + 1] - oy);
+          const sz = pz - (P[i0 + 2] - oz);
+          const u = (sx * hx + sy * hy + sz * hz) / det;
+          if (u < 0 || u > 1) continue;
+          const qx = sy * e1z - sz * e1y;
+          const qy = sz * e1x - sx * e1z;
+          const qz = sx * e1y - sy * e1x;
+          const v = (d[0] * qx + d[1] * qy + d[2] * qz) / det;
+          if (v < 0 || u + v > 1) continue;
+          if ((e2x * qx + e2y * qy + e2z * qz) / det > 0) hits++;
+        }
+        if (hits % 2 === 1) votes++;
+      }
+      return votes >= 2;
+    };
+    const depth = new Int32Array(nPieces);
+    for (let a = 0; a < nPieces && budget > 0; a++) {
+      for (let b = 0; b < nPieces && budget > 0; b++) {
+        if (a === b) continue;
+        const oa = a * W;
+        const ob = b * W;
+        // only a piece whose box lies within the other's box can be inside it
+        if (acc[oa + 10] < acc[ob + 10] || acc[oa + 11] < acc[ob + 11] || acc[oa + 12] < acc[ob + 12]) continue;
+        if (acc[oa + 13] > acc[ob + 13] || acc[oa + 14] > acc[ob + 14] || acc[oa + 15] > acc[ob + 15]) continue;
+        budget -= 3 * nT;
+        if (inside(a, b)) depth[a]++;
+      }
+    }
+    if (budget > 0) for (let k = 0; k < nPieces; k++) factor[k] = (depth[k] % 2 === 0 ? 1 : -1) * (acc[k * W] < 0 ? -1 : 1);
+  }
+  let det6 = 0;
+  let fx = 0;
+  let fy = 0;
+  let fz = 0;
+  let mxx = 0;
+  let myy = 0;
+  let mzz = 0;
+  let mxy = 0;
+  let mxz = 0;
+  let myz = 0;
+  for (let k = 0; k < nPieces; k++) {
+    const o = k * W;
+    const f = factor[k];
+    det6 += f * acc[o];
+    fx += f * acc[o + 1];
+    fy += f * acc[o + 2];
+    fz += f * acc[o + 3];
+    mxx += f * acc[o + 4];
+    myy += f * acc[o + 5];
+    mzz += f * acc[o + 6];
+    mxy += f * acc[o + 7];
+    mxz += f * acc[o + 8];
+    myz += f * acc[o + 9];
+  }
+  const volume = Math.max(0, det6 / 6);
+  let centroid: Vec3 = [ox, oy, oz];
+  let inertia: MeshProperties['inertia'] = [0, 0, 0, 0, 0, 0];
+  if (volume > 0) {
+    const gx = fx / 24 / volume;
+    const gy = fy / 24 / volume;
+    const gz = fz / 24 / volume;
+    centroid = [ox + gx, oy + gy, oz + gz];
+    // second moments about the centroid
+    const qxx = mxx / 120 - volume * gx * gx;
+    const qyy = myy / 120 - volume * gy * gy;
+    const qzz = mzz / 120 - volume * gz * gz;
+    const qxy = mxy / 120 - volume * gx * gy;
+    const qxz = mxz / 120 - volume * gx * gz;
+    const qyz = myz / 120 - volume * gy * gz;
+    inertia = [qyy + qzz, qxx + qzz, qxx + qyy, -qxy, -qxz, -qyz];
+  }
 
   return {
     triangles: nT,
@@ -469,13 +699,14 @@ export function meshProperties(mesh: Mesh): MeshProperties {
     volume,
     centroid,
     inertia,
-    closed: openEdges === 0 && nT > 0,
+    closed,
     openEdges,
+    pieces: nPieces,
   };
 }
 
 /** Mass (kg), centre of mass (mm) and inertia about it (kg·m², [Ixx, Iyy, Izz, Ixy, Ixz, Iyz], off-diagonal entries of the matrix) for a density in kg/m³. */
-export function massFromMesh(props: MeshProperties, density: number): { mass: number; com: Vec3; inertia: number[] } {
+export function massFromMesh(props: Pick<MeshProperties, 'volume' | 'centroid' | 'inertia'>, density: number): { mass: number; com: Vec3; inertia: number[] } {
   const mass = density * props.volume * 1e-9; // mm³ -> m³
   const k = density * 1e-15; // mm^5 -> m^5
   return { mass, com: [props.centroid[0], props.centroid[1], props.centroid[2]], inertia: props.inertia.map((v) => v * k) };
@@ -663,7 +894,8 @@ const PLANE_FLAT = 0.002; // largest distance from the plane, as a fraction of t
 const CYL_PERP = Math.sin((2 * Math.PI) / 180); // rms of (normal . axis) for a cylinder
 const CYL_SPREAD = 0.003; // second eigenvalue of the normal covariance: below this the arc is under about 11 degrees
 const SPHERE_NORMAL = Math.cos((25 * Math.PI) / 180); // largest angle between a triangle normal and the radius of a sphere
-const ROUND_DEV = 0.015; // largest deviation of a vertex distance from the fitted radius, as a fraction of the radius
+const ROUND_DEV = 0.002; // largest deviation of a vertex distance from the fitted radius, as a fraction of the radius
+const SPHERE_SPREAD = 2 * Math.sin((2 * Math.PI) / 180); // the normals of a ball face point in all three directions: least rms component
 
 function normalise(v: Vec3): Vec3 {
   const l = Math.hypot(v[0], v[1], v[2]);
@@ -679,14 +911,19 @@ function normalise(v: Vec3): Vec3 {
  * Cylinder: the area-weighted covariance of the normals has one eigenvalue near zero (all normals perpendicular
  * to one direction, rms within 2 degrees); that eigenvector is the axis. The vertices are projected on the plane
  * perpendicular to the axis and a circle is fitted (algebraic least squares); all vertices must lie within
- * 1.5 % of the radius from it. A cone or a general swept patch fails one of the two tests. For a partial arc
+ * 0.2 % of the radius from it. A cone or a general swept patch fails one of the two tests. For a partial arc
  * the normals must span at least about 11 degrees (second covariance eigenvalue >= 0.003); a shorter arc has no
  * reliable axis and is a plane if it is flat enough, else 'other'. From about 90 degrees on, the fit is well conditioned.
  *
- * Sphere: least-squares sphere through the vertices, all within 1.5 % of the radius, and every triangle
+ * With `strict` (a region found by growing, not a CAD face) a cylinder must also be made of at least three
+ * flat strips with different directions, and with three or four strips none may be much wider than the
+ * others: two flat faces that meet at a shallow angle, or a face with a chamfer on each side, have corners
+ * that lie on a circle exactly and would otherwise pass.
+ *
+ * Sphere: least-squares sphere through the vertices, all within 0.2 % of the radius, and every triangle
  * normal within 25 degrees of the radius through the triangle (a cone's base circle and apex alone would fit).
  */
-function classify(mesh: Mesh, adj: Adjacency, tris: number[]): Feature {
+function classify(mesh: Mesh, adj: Adjacency, tris: number[], strict = false): Feature {
   const P = mesh.positions;
   const I = mesh.indices;
   let A = 0;
@@ -856,7 +1093,7 @@ function classify(mesh: Mesh, adj: Adjacency, tris: number[]): Feature {
         for (let i = 0; i < nv; i++) {
           dev = Math.max(dev, Math.abs(Math.hypot(xs[i] - xm - sol[0], ys[i] - ym - sol[1]) - r));
         }
-        if (dev <= ROUND_DEV * r) {
+        if (dev <= ROUND_DEV * r && (!strict || roundStrips(mesh, adj, tris, axis, u, w))) {
           const ca = sol[0] + xm;
           const cb = sol[1] + ym;
           const sm = (smin + smax) / 2;
@@ -873,8 +1110,9 @@ function classify(mesh: Mesh, adj: Adjacency, tris: number[]): Feature {
     }
   }
 
-  // Sphere: |p|² = 2 c . p + k
-  {
+  // Sphere: |p|² = 2 c . p + k. Normals that all lie square to one direction are no ball: the corners of
+  // two flat faces that share an edge lie on a sphere as well.
+  if (Math.sqrt(Math.max(0, eig.values[0])) > SPHERE_SPREAD && (!strict || tris.length >= 8)) {
     const M = [
       [0, 0, 0, 0],
       [0, 0, 0, 0],
@@ -931,13 +1169,161 @@ function classify(mesh: Mesh, adj: Adjacency, tris: number[]): Feature {
 }
 
 /**
+ * Whether the triangles look like a round face cut into flat strips: at least three directions of normal
+ * around the axis, and for three or four none of the strips more than 1.6 times as wide as the middle one.
+ */
+function roundStrips(mesh: Mesh, adj: Adjacency, tris: number[], axis: Vec3, u: Vec3, w: Vec3): boolean {
+  const P = mesh.positions;
+  const I = mesh.indices;
+  const N = adj.normal;
+  const list: { angle: number; t: number }[] = [];
+  for (const t of tris) {
+    if (adj.area[t] === 0) continue;
+    const a = N[3 * t] * u[0] + N[3 * t + 1] * u[1] + N[3 * t + 2] * u[2];
+    const b = N[3 * t] * w[0] + N[3 * t + 1] * w[1] + N[3 * t + 2] * w[2];
+    list.push({ angle: Math.atan2(b, a), t });
+  }
+  if (list.length < 3) return false;
+  list.sort((p, q) => p.angle - q.angle);
+  const step = Math.PI / 180;
+  // strips: runs of triangles whose normals are within a degree of the one before
+  const strips: number[][] = [[list[0].t]];
+  for (let i = 1; i < list.length; i++) {
+    if (list[i].angle - list[i - 1].angle > step) strips.push([]);
+    strips[strips.length - 1].push(list[i].t);
+  }
+  // the run that ends at +180 degrees and the one that starts at -180 are one strip
+  if (strips.length > 1 && list[0].angle + 2 * Math.PI - list[list.length - 1].angle <= step) {
+    const last = strips.pop()!;
+    strips[0].push(...last);
+  }
+  if (strips.length < 3) return false;
+  if (strips.length > 4) return true;
+  const widths = strips.map((strip) => {
+    // across the strip: along (axis x normal)
+    const t0 = strip[0];
+    const n: Vec3 = [N[3 * t0], N[3 * t0 + 1], N[3 * t0 + 2]];
+    const d: Vec3 = [axis[1] * n[2] - axis[2] * n[1], axis[2] * n[0] - axis[0] * n[2], axis[0] * n[1] - axis[1] * n[0]];
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (const t of strip) {
+      for (let c = 0; c < 3; c++) {
+        const v = 3 * I[3 * t + c];
+        const q = P[v] * d[0] + P[v + 1] * d[1] + P[v + 2] * d[2];
+        lo = Math.min(lo, q);
+        hi = Math.max(hi, q);
+      }
+    }
+    return hi - lo;
+  });
+  widths.sort((p, q) => p - q);
+  return widths[widths.length - 1] <= STRIP_RATIO * widths[Math.floor((widths.length - 1) / 2)];
+}
+
+const STRIP_RATIO = 1.6; // a strip of a round face is at most this much wider than its neighbour
+const FLAT_STEP = Math.cos((1 * Math.PI) / 180); // neighbouring triangles of one flat patch
+const FLAT_ALL = Math.cos((2 * Math.PI) / 180); // every triangle of a flat patch against the first
+
+/**
+ * The flat patch around `seed`: triangles reached across shared edges whose normals stay within a degree of
+ * their neighbour's and within two degrees of the seed's. Marks them in `owner` with `id`.
+ */
+function flatPatch(adj: Adjacency, seed: number, owner: Int32Array, id: number): number[] {
+  const n = adj.normal;
+  const out = [seed];
+  owner[seed] = id;
+  for (let head = 0; head < out.length; head++) {
+    const t = out[head];
+    for (let e = 0; e < 3; e++) {
+      const v = adj.nbr[3 * t + e];
+      if (v < 0 || owner[v] !== -1) continue;
+      const step = n[3 * t] * n[3 * v] + n[3 * t + 1] * n[3 * v + 1] + n[3 * t + 2] * n[3 * v + 2];
+      const all = n[3 * seed] * n[3 * v] + n[3 * seed + 1] * n[3 * v + 1] + n[3 * seed + 2] * n[3 * v + 2];
+      if (adj.area[v] === 0 || (step > FLAT_STEP && all > FLAT_ALL)) {
+        owner[v] = id;
+        out.push(v);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * The flat patch around `seed` together with the flat patches beside it that look like strips of the same
+ * round face: they meet at less than `maxAngle` degrees and are about as wide, measured square to the edge
+ * they share, as the patch they are reached from. A wide flat face next to a fillet is not taken along, and
+ * neither is the fillet when the start is on the flat face.
+ */
+function stripChain(mesh: Mesh, adj: Adjacency, seed: number, maxAngle: number): { first: number[]; all: number[]; patches: number } {
+  const P = mesh.positions;
+  const I = mesh.indices;
+  const n = adj.normal;
+  const cosLimit = Math.cos((maxAngle * Math.PI) / 180);
+  const owner = new Int32Array(adj.triangles).fill(-1);
+  const patches: number[][] = [flatPatch(adj, seed, owner, 0)];
+  const REFUSED = -2;
+  // greatest distance of a patch's corners from the line through a and b
+  const width = (patch: number[], a: number, b: number): number => {
+    const ax = P[3 * a];
+    const ay = P[3 * a + 1];
+    const az = P[3 * a + 2];
+    let dx = P[3 * b] - ax;
+    let dy = P[3 * b + 1] - ay;
+    let dz = P[3 * b + 2] - az;
+    const dl = Math.hypot(dx, dy, dz);
+    if (!(dl > 0)) return 0;
+    dx /= dl;
+    dy /= dl;
+    dz /= dl;
+    let far = 0;
+    for (const t of patch) {
+      for (let c = 0; c < 3; c++) {
+        const v = 3 * I[3 * t + c];
+        const px = P[v] - ax;
+        const py = P[v + 1] - ay;
+        const pz = P[v + 2] - az;
+        const along = px * dx + py * dy + pz * dz;
+        far = Math.max(far, Math.hypot(px - along * dx, py - along * dy, pz - along * dz));
+      }
+    }
+    return far;
+  };
+  for (let k = 0; k < patches.length; k++) {
+    const patch = patches[k];
+    for (const t of patch) {
+      for (let e = 0; e < 3; e++) {
+        const v = adj.nbr[3 * t + e];
+        if (v < 0 || owner[v] !== -1) continue;
+        const dot = n[3 * t] * n[3 * v] + n[3 * t + 1] * n[3 * v + 1] + n[3 * t + 2] * n[3 * v + 2];
+        if (!(dot > cosLimit)) continue;
+        const id = patches.length;
+        const next = flatPatch(adj, v, owner, id);
+        const a = I[3 * t + e];
+        const b = I[3 * t + (e + 1) % 3];
+        const w0 = width(patch, a, b);
+        const w1 = width(next, a, b);
+        if (w0 > 0 && w1 > 0 && Math.max(w0, w1) <= STRIP_RATIO * Math.min(w0, w1)) patches.push(next);
+        else for (const x of next) owner[x] = REFUSED;
+      }
+    }
+  }
+  return { first: patches[0], all: patches.flat(), patches: patches.length };
+}
+
+const COARSE_ANGLE = 50; // strips of a round face cut into as few as eight flats meet at 45 degrees
+
+/**
  * The surface feature that contains triangle `triangle`.
  * The region is the CAD face that holds the triangle when `mesh.faces` is given (a triangle that no range
- * holds falls back to region growing); otherwise it is grown from the triangle across shared edges while the
- * angle between neighbouring triangle normals stays below `maxAngle` degrees (default 32, so a hole made of 12
- * or more flat strips is still one region). The region must not leak across a sharp edge, but it does follow a
- * smooth (tangent) transition such as a fillet running into a plane; give `faces` to separate those.
- * The region is then classified by fitting, see `classify`.
+ * holds falls back to region growing) and is classified by fitting, see `classify`.
+ *
+ * Without `faces` the region is first grown from the triangle across shared edges while the angle between
+ * neighbouring triangle normals stays below `maxAngle` degrees (default 32, so a hole made of 12 or more flat
+ * strips is one region). If that is no round face, the flat strips of about one width around the picked one
+ * are tried (a hole cut into 8 to 11 flats, a fillet between flat faces, the round end of a slot). Failing
+ * that, the flat patch under the triangle is given when it is a face of its own, else the smooth region as
+ * 'other'. Eight equal flats are always read as round: an octagonal bar and a coarse round one are the same
+ * triangles.
  */
 export function featureAt(mesh: Mesh, triangle: number, maxAngle = 32): Feature {
   const nT = mesh.indices.length / 3;
@@ -953,8 +1339,24 @@ export function featureAt(mesh: Mesh, triangle: number, maxAngle = 32): Feature 
       }
     }
   }
-  if (!tris) tris = growRegion(adj, triangle, maxAngle);
-  return classify(mesh, adj, tris);
+  if (tris) return classify(mesh, adj, tris);
+  // No CAD faces (an STL or OBJ file): the face has to be found from the triangles alone.
+  const smooth = classify(mesh, adj, growRegion(adj, triangle, maxAngle), true);
+  if (smooth.kind === 'cylinder' || smooth.kind === 'sphere') return smooth;
+  // A round face cut into few flats, or one that runs smoothly into flat faces (a fillet, the end of a
+  // slot): the strips of about one width around the picked one.
+  const chain = stripChain(mesh, adj, triangle, Math.max(maxAngle, COARSE_ANGLE));
+  if (chain.patches >= 4) {
+    const round = classify(mesh, adj, chain.all, true);
+    if (round.kind === 'cylinder') return round;
+  }
+  if (smooth.kind === 'plane') return smooth;
+  // Neither: the flat patch that was picked, unless it is one of several strips of a curved face.
+  if (chain.patches <= 2) {
+    const flat = classify(mesh, adj, chain.first, true);
+    if (flat.kind === 'plane') return flat;
+  }
+  return smooth;
 }
 
 /** Centre, unit normal and radius of the circle through three points (for placing a point at the centre of a hole from three picks on its edge). Null when the points are in line. */

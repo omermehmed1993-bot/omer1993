@@ -1,7 +1,7 @@
 // Files to take the mechanism elsewhere: MuJoCo and URDF for simulation with
 // contact, and the model itself as JSON, which can also be read back in.
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { toMJCF, toURDF, validateModel, type Model } from '../core';
+import { MAX_STEPS, toMJCF, toURDF, validateModel, type Model } from '../core';
 
 type Kind = 'mjcf' | 'urdf' | 'json' | 'open';
 
@@ -116,6 +116,24 @@ export function ExportDialog(props: { model: Model; shapeCount: number; onOpen: 
     const candidate = (value as { model?: unknown } | null)?.model ?? value;
     if (!looksLikeModel(candidate)) {
       setProblem('This is not a model file of this tool: it has no points, bodies, joints, rods, loads, range of motion and goal.');
+      return;
+    }
+    // Sizes this page can show and work out without standing still for a long time.
+    const counts: [string, number, number][] = [
+      ['points', candidate.points.length, 2000],
+      ['parts', candidate.bodies.length, 500],
+      ['joints', candidate.joints.length, 500],
+      ['rods and actuators', candidate.links.length, 500],
+      ['loads', candidate.loads.length, 500],
+    ];
+    const tooMany = counts.find(([, n, most]) => n > most);
+    if (tooMany) {
+      setProblem(`This model has ${tooMany[1].toLocaleString('en-US')} ${tooMany[0]}; this tool takes up to ${tooMany[2].toLocaleString('en-US')}.`);
+      return;
+    }
+    const steps = (candidate.sweep as { steps?: unknown }).steps;
+    if (typeof steps !== 'number' || !Number.isFinite(steps) || steps < 1 || steps > MAX_STEPS) {
+      setProblem(`This model file asks for ${typeof steps === 'number' ? steps.toLocaleString('en-US') : 'an unreadable number of'} steps in its range of motion; this tool takes 1 to ${MAX_STEPS}.`);
       return;
     }
     try {

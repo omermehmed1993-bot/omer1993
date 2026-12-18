@@ -67,6 +67,22 @@ export async function dropMesh(id: string): Promise<void> {
   }
 }
 
+/**
+ * Stores again what this session holds of `ids` and the browser has lost. The same page open in a second
+ * tab clears out what its own model does not use, which can be the shapes of this one.
+ */
+export async function ensureStored(ids: string[]): Promise<void> {
+  try {
+    const keys = new Set((await run('readonly', (s) => s.getAllKeys())) as IDBValidKey[]);
+    for (const id of ids) {
+      const mesh = held.get(id);
+      if (mesh && !keys.has(id)) await run('readwrite', (s) => s.put({ name: mesh.name, positions: mesh.positions, indices: mesh.indices, faces: mesh.faces }, id));
+    }
+  } catch {
+    // storage unavailable: the shapes stay in memory
+  }
+}
+
 /** Removes stored meshes that no shape refers to any more (left behind by an earlier visit). */
 export async function dropMeshesExcept(keep: string[]): Promise<void> {
   try {

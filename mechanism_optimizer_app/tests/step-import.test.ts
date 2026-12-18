@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { combineMass, featureAt, massFromMesh, meshProperties, meshesFromStep, weld, type Mesh, type StepResult, type Vec3 } from '../src/core';
+import { combineMass, featureAt, massFromMesh, meshProperties, meshesFromStep, STEP_READ, stepName, weld, type Mesh, type StepResult, type Vec3 } from '../src/core';
 
 // Node's own modules, reached by name so that the project needs no Node type definitions.
 const fsName = 'node:fs';
@@ -16,12 +16,7 @@ async function fixture(): Promise<Mesh[]> {
   const start = createRequire(import.meta.url)('occt-import-js') as () => Promise<{ ReadStepFile: (data: Uint8Array, params: unknown) => StepResult }>;
   const occt = await start();
   const data = readFileSync(new URL('./fixtures/link-and-pin.step', import.meta.url));
-  const result = occt.ReadStepFile(new Uint8Array(data), {
-    linearUnit: 'millimeter',
-    linearDeflectionType: 'bounding_box_ratio',
-    linearDeflection: 0.001,
-    angularDeflection: 0.3,
-  });
+  const result = occt.ReadStepFile(new Uint8Array(data), { ...STEP_READ });
   return meshesFromStep(result, 'file').map((m) => weld(m));
 }
 
@@ -120,5 +115,26 @@ describe('several solids as one part', () => {
     expect(pair.inertia[0]).toBeCloseTo(0.02, 12);
     expect(pair.inertia[2]).toBeCloseTo(0.04, 12);
     expect(combineMass([])).toBeNull();
+  });
+});
+
+describe('names in a STEP file', () => {
+  test('UTF-8 handed on one byte per letter is read as the letters meant', () => {
+    expect(stepName('pin Ã\u009816')).toBe('pin Ø16');
+    expect(stepName('WÃ¼rfel-Ð±Ð»Ð¾Ðº')).toBe('Würfel-блок');
+  });
+  test('the escapes of the STEP format are resolved', () => {
+    expect(stepName('pin \\X2\\00D8\\X0\\16')).toBe('pin Ø16');
+    expect(stepName('W\\X\\FCrfel')).toBe('Würfel');
+    expect(stepName('\\X2\\0431043B043E043A\\X0\\')).toBe('блок');
+  });
+  test('plain names, and Latin-1 letters that are not UTF-8, stay as they are', () => {
+    expect(stepName('  base plate ')).toBe('base plate');
+    expect(stepName('Würfel')).toBe('Würfel');
+  });
+  test('names reach the meshes', () => {
+    const tri = { attributes: { position: { array: [0, 0, 0, 1, 0, 0, 0, 1, 0] } }, index: { array: [0, 1, 2] } };
+    const got = meshesFromStep({ success: true, root: { name: '', meshes: [], children: [{ name: 'WÃ¼rfel', meshes: [0], children: [] }, { name: 'WÃ¼rfel', meshes: [1], children: [] }] }, meshes: [{ ...tri, name: 'WÃ¼rfel' }, { ...tri, name: 'WÃ¼rfel' }] });
+    expect(got.map((m) => m.name)).toEqual(['Würfel', 'Würfel 2']);
   });
 });

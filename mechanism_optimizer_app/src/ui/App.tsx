@@ -9,7 +9,7 @@ import { Viewport } from './Viewport';
 import { Pick } from './fields';
 import { fmt } from './format';
 import { ShapesPanel, type Picked } from './ShapesPanel';
-import { dropMeshesExcept, heldMesh, loadMesh } from './shapeStore';
+import { ensureStored, dropMeshesExcept, heldMesh, loadMesh } from './shapeStore';
 import type { ShapeMeta } from './shapes';
 import { readPalette } from './viewport/theme';
 import type { ShapeMark, ShownShape } from './viewport/shapes';
@@ -62,6 +62,12 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
   const [picking, setPicking] = useState(false);
   const [picked, setPicked] = useState<Picked | null>(null);
   const [exporting, setExporting] = useState(false);
+  const exportButton = useRef<HTMLButtonElement>(null);
+  // the dialog is taken off the page when it closes, so the keyboard is handed back to its button here
+  const closeExport = () => {
+    setExporting(false);
+    window.setTimeout(() => exportButton.current?.focus(), 0);
+  };
   /** A model opened from a file, so that Reset returns to it. */
   const opened = useRef<Model | null>(null);
   const [fitNonce, setFitNonce] = useState(0);
@@ -97,6 +103,9 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
       } catch {
         // storage unavailable
       }
+      // whoever writes the model also keeps its shapes stored
+      const kept = saved.current.shapes ?? [];
+      if (kept.length > 0) void ensureStored(kept.map((s) => s.id));
     }, 400);
     return () => window.clearTimeout(t);
   }, [model, presetId, baseline, shapes]);
@@ -120,6 +129,13 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
 
   // What the 3D view draws of the shapes: those shown, in the colour of their part.
   const bodyKey = model.bodies.map((b) => b.id).join('|');
+  // A shape whose part was removed belongs to no part: a part added later may get the same internal
+  // id, and the shape must not attach itself to it.
+  useEffect(() => {
+    if (shapes.some((s) => s.body !== '' && !model.bodies.some((b) => b.id === s.body))) {
+      setShapes((all) => all.map((s) => (s.body !== '' && !model.bodies.some((b) => b.id === s.body) ? { ...s, body: '' } : s)));
+    }
+  }, [bodyKey, shapes]);
   const shownShapes = useMemo<ShownShape[]>(() => {
     const palette = readPalette();
     const moving = model.bodies.filter((b) => b.id !== GROUND).map((b) => b.id);
@@ -235,7 +251,7 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
           <button type="button" className="button button-quiet" onClick={() => loadPreset(presetId)}>
             Reset
           </button>
-          <button type="button" className="button" onClick={() => setExporting(true)}>
+          <button type="button" className="button" ref={exportButton} onClick={() => setExporting(true)}>
             Export…
           </button>
           {undo && (
@@ -385,7 +401,7 @@ export function App(props: { initial: Saved; onSnapshot: (get: () => Saved) => v
           )}
         </section>
       </main>
-      {exporting && <ExportDialog model={model} shapeCount={shapes.length} onOpen={openModel} onClose={() => setExporting(false)} />}
+      {exporting && <ExportDialog model={model} shapeCount={shapes.length} onOpen={openModel} onClose={closeExport} />}
     </div>
   );
 }

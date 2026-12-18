@@ -650,6 +650,7 @@ describe('massFromMesh', () => {
 
   it('keeps the sign of products of inertia', () => {
     const props: MeshProperties = {
+      pieces: 1,
       triangles: 0,
       bounds: { min: [0, 0, 0], max: [1, 1, 1] },
       area: 0,
@@ -1090,11 +1091,12 @@ describe('featureAt on other shapes', () => {
     expect(() => featureAt(mesh, -1)).toThrow(Error);
   });
 
-  it('maxAngle controls the leak: a very small angle splits a curved region', () => {
+  it('a very small maxAngle still finds the arc, through its strips of one width', () => {
     const mesh = arcPatch(8, Math.PI / 2, 20, 8); // 11.25 degrees between strips
     const f = featureAt(mesh, 0, 5);
-    expect(f.triangles).toHaveLength(2);
-    expect(f.kind).toBe('plane');
+    expect(f.kind).toBe('cylinder');
+    expect(f.triangles).toHaveLength(16);
+    if (f.kind === 'cylinder') expect(f.radius).toBeCloseTo(8, 4);
   });
 });
 

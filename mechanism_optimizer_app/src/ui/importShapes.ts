@@ -2,7 +2,7 @@
 // STEP file needs the Open CASCADE reader, which is loaded from a separate
 // file the first time one is opened.
 import { parseOBJ, parseSTL, weld, type Mesh } from '../core/mesh';
-import { meshesFromStep, type StepResult } from '../core/step';
+import { STEP_READ, meshesFromStep, type StepResult } from '../core/step';
 
 /** The unit an STL or OBJ file is written in (these formats do not say). A STEP file states its own. */
 export type FileUnit = 'mm' | 'cm' | 'm' | 'in';
@@ -23,6 +23,7 @@ function stepReader(): Promise<StepReader> {
       location.protocol === 'file:'
         ? 'STEP files can only be opened when the page is served, not when it is opened from disk. Run "npm run preview" and open the address it prints, or import an STL or OBJ file instead.'
         : 'The STEP reader could not be loaded (it is a separate file beside this page). Import an STL or OBJ file instead.';
+    if (location.protocol === 'file:') throw new Error(missing);
     let binary: ArrayBuffer;
     try {
       const got = await fetch('occt/occt-import-js.wasm');
@@ -83,12 +84,7 @@ export async function readShapeFile(file: File, unit: FileUnit): Promise<Mesh[]>
     meshes = parseOBJ(await file.text(), name).map((m) => scaled(m, UNIT_SCALE[unit]));
   } else if (ext === 'step' || ext === 'stp') {
     const occt = await stepReader();
-    const result = occt.ReadStepFile(new Uint8Array(await file.arrayBuffer()), {
-      linearUnit: 'millimeter',
-      linearDeflectionType: 'bounding_box_ratio',
-      linearDeflection: 0.001,
-      angularDeflection: 0.3,
-    });
+    const result = occt.ReadStepFile(new Uint8Array(await file.arrayBuffer()), { ...STEP_READ });
     meshes = meshesFromStep(result, name);
   } else {
     throw new Error(`"${file.name}" is not a STEP, STL or OBJ file.`);

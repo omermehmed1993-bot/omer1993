@@ -117,15 +117,24 @@ and OBJ files. Nothing is uploaded: the files are read in the browser.
   length, axis and centre, a flat face with its middle, or a ball with its
   centre. One button adds a point there; for a round face another adds the
   point and a hinge about its axis. The point clicked and the nearest corner
-  are offered as well.
+  are offered as well. A STEP file says which triangles belong to which face,
+  so its faces are exact. An STL or OBJ file holds triangles only: there a
+  round face is recognised from flat strips of one width (eight or more around
+  a full circle), and a fillet or the round end of a slot is told apart from
+  the flat faces it runs into.
 - **Mass from the shapes**: a closed shape has a volume, so a density (steel,
   aluminium, titanium, plastics, or a typed value) gives its mass, centre of
   mass and all six inertia values. "Use this mass" writes them to the part and
-  adds its centre-of-mass point; several shapes on one part are added up about
-  their common centre. A shape with open edges has no volume and is left out,
-  with the number of open edges shown.
+  moves its centre-of-mass point there (a new point is made when a joint, rod
+  or load also uses the old one); several shapes on one part are added up
+  about their common centre. A file with several solids is added up whichever
+  way each is wound, and a closed surface inside another counts as a cavity.
+  A shape with open edges encloses no volume and is left out, with the number
+  of open edges shown. The button reads "In use" only while mass, centre and
+  inertia of the part are exactly what its shapes give.
 - **Storage**: the shapes are kept in the browser's own storage next to the
-  model and come back on reload. They are not part of the model file.
+  model and come back on reload. They are not part of the model file. A shape
+  whose part is deleted stays, standing still, until it is given another part.
 
 ## Export
 
@@ -135,14 +144,15 @@ and OBJ files. Nothing is uploaded: the files are read in the browser.
 | --- | --- |
 | MuJoCo (MJCF) | simulation with contact, gravity and motors in MuJoCo |
 | URDF | ROS, MoveIt and other robot tools |
-| Model file (JSON) | this tool's own description, to keep or pass on; "Open a model file" reads it back |
+| Model file (JSON) | this tool's own description, to keep or pass on; "Open a model file" reads it back (up to 2 000 points, 500 parts, joints, rods and loads each, and 720 steps) |
 
 Lengths are written in metres. Parts become bodies with their mass, centre of
 mass and inertia, hinges and sliders become joints, and closed chains, rods and
 ball joints become equality constraints and tendons in MJCF. URDF can only
 describe a tree, so a mechanism with a closed chain is cut and the cut joints
 are listed in the notes under the text, as is every other thing the format
-cannot say. A part without a mass gets a 1 g stand-in so the file loads; give
+cannot say. A part without a mass gets a small stand-in mass so the file loads
+(a thousandth of the lightest part that has one, or 1 g when none has); give
 the parts real masses (from the shapes or typed) before running it over time.
 Parts with a bar radius are written as round bars that collide with each
 other; the CAD shapes themselves are not written. Joint friction and the
@@ -175,7 +185,7 @@ duration of the motion are not exported.
 | `tests/clearance.test.ts` | clearance between parts against hand calculations |
 | `tests/step3.test.ts` | repeated searches and the tolerance study against known answers |
 | `tests/dynamics.test.ts`, `tests/step4.test.ts` | inertial forces and joint friction against textbook formulas |
-| `tests/mesh.test.ts`, `tests/step-import.test.ts`, `tests/shapes-ui.test.ts` | shape reading, mass properties and picked features against solids with known answers |
+| `tests/mesh.test.ts`, `tests/step-import.test.ts`, `tests/shapes-ui.test.ts`, `tests/step5.test.ts` | shape reading, mass properties and picked features against solids with known answers |
 | `tests/export.test.ts` | the MJCF and URDF writers |
 | `tests/models.ts`, `tests/invariants.ts` | test mechanisms and the independent checks |
 
@@ -282,8 +292,13 @@ OBJ with quads and several objects, shifted and rotated copies), and a STEP
 file of a plate with two holes and a pin, made in a CAD kernel, where the
 volume, the centre and both holes (position, diameter, length, axis) must come
 out as drawn. `tests/shapes-ui.test.ts` follows the path the page takes: mass
-from a density, two shapes on one part by the parallel-axis rule, and a hinge
-placed on a picked hole.
+from a density, two shapes on one part by the parallel-axis rule, an open
+surface giving no mass, and a hinge placed on a picked hole.
+`tests/step5.test.ts` holds the cases an independent test got wrong answers
+for: two flat faces 20 degrees apart and a face with a chamfer on each side
+(flat, not round), pins cut into 8 to 16 flats, a fillet between flat faces,
+the ends of a slot, a notched polygon in an OBJ file, and files holding
+solids wound opposite ways, a cavity, and a solid inside a cavity.
 
 The export is checked in MuJoCo itself. `tools/check_export.py` loads the MJCF
 of every example and test mechanism, moves it through the same positions as the
@@ -383,14 +398,28 @@ files it reads.
   in CAD. Plates, housings and covers have to be approximated by bars, and
   parts do not push each other away when they touch (there is no contact
   force). For contact, export to MuJoCo.
-- CAD shapes are read as triangles. A round face is recognised from its
-  triangles, so its diameter and centre are as good as the mesh: exact to a
-  few thousandths of a millimetre for STEP files, coarser for a rough STL.
-  Volumes of round parts come out slightly small for the same reason (0.01 %
-  on the test plate). Assembly structure, colours and mates in a STEP file are
-  not used: joints are still defined here.
+- CAD shapes are read as triangles. Diameters and centres of round faces are
+  exact for STEP files (the corners of the triangles lie on the true face).
+  Volumes of round parts come out slightly small, because flats cut across
+  the curve: 0.02 % for a tube, 0.04 % for a ring, 0.07 % for a ball stud and
+  0.08 % for a cone, measured against the CAD kernel. A flat-sided part is
+  exact. Colours and mates in a STEP file are not used: joints are still
+  defined here. A part used several times in an assembly comes with the name
+  of the part each time, numbered, not with the names of its copies.
+- In an STL or OBJ file faces have to be guessed from triangles. A round face
+  cut into fewer than eight flats is read as flat faces, and eight or more
+  equal flats are always read as round (an octagonal bar and a coarse round
+  one are the same triangles). A blend that is not a plain round fillet is
+  reported as "curved face" without a centre. Check the diameter the tool
+  reports, or use STEP. The length given for a round face is its extent along
+  the axis, which is longer than the centre line when the hole meets a
+  slanted face.
+- Picking a face needs a mouse or a finger; there is no keyboard way to do it.
+  Points can always be typed in.
 - Shapes stay in the browser they were loaded in. The model file and the
-  exported MJCF and URDF files do not contain them.
+  exported MJCF and URDF files do not contain them. The page keeps one model
+  per browser: opened in two tabs, the tab that was edited last is the one
+  that is there after a reload.
 - The exported files are checked in MuJoCo for positions and holding forces.
   Contact in the simulator is between the round bars of the parts, not their
   CAD shapes. Friction and the duration of the motion are not exported, and a

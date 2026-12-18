@@ -69,36 +69,57 @@ export function describeShape(id: string, mesh: Mesh, body: string, density: num
 
 /** Mass (kg), centre of mass (mm) and inertia (kg·m²) of one shape at its density. */
 export function shapeMass(s: ShapeMeta): { mass: number; com: Vec3; inertia: number[] } {
-  return massFromMesh(
-    { triangles: s.triangles, bounds: { min: [0, 0, 0], max: s.size }, area: 0, volume: s.volume, centroid: s.centroid, inertia: s.inertia as MeshProperties['inertia'], closed: s.closed, openEdges: s.openEdges },
-    s.density,
-  );
+  return massFromMesh({ volume: s.volume, centroid: s.centroid, inertia: s.inertia as MeshProperties['inertia'] }, s.density);
 }
 
-/** The shapes on a part taken together, or null when they have no mass. */
+/** Whether a shape has a mass that can be relied on: a closed surface with a volume and a density. */
+export const hasMass = (s: ShapeMeta): boolean => s.closed && s.volume > 0 && s.density > 0;
+
+/**
+ * The shapes on a part taken together, or null when none of them has a mass. A surface that is not
+ * closed encloses no volume (the number worked out for it depends on where it is measured from), so it
+ * is left out.
+ */
 export function bodyMassFromShapes(shapes: ShapeMeta[], body: string): { mass: number; com: Vec3; inertia: number[] } | null {
-  return combineMass(shapes.filter((s) => s.body === body && s.volume > 0 && s.density > 0).map(shapeMass));
+  return combineMass(shapes.filter((s) => s.body === body && hasMass(s)).map(shapeMass));
 }
 
 const round = (v: number, digits = 6) => Number(v.toPrecision(digits));
-/** A position to a millionth of a millimetre, without the noise of the arithmetic that found it. */
-const tidyPos = (p: Vec3): Vec3 => [Math.round(p[0] * 1e6) / 1e6 + 0, Math.round(p[1] * 1e6) / 1e6 + 0, Math.round(p[2] * 1e6) / 1e6 + 0];
+/**
+ * A position to a ten-thousandth of a millimetre. The corners of a shape are kept as 32-bit numbers,
+ * which are good to about 0.00002 mm at 150 mm from the origin: digits beyond this are noise, and a
+ * hole drawn at 150 would otherwise be stored as 149.999998.
+ */
+const tidyPos = (p: Vec3): Vec3 => [Math.round(p[0] * 1e4) / 1e4 + 0, Math.round(p[1] * 1e4) / 1e4 + 0, Math.round(p[2] * 1e4) / 1e4 + 0];
+/** A direction without the same noise. */
+const tidyDir = (p: Vec3): Vec3 => [Math.round(p[0] * 1e6) / 1e6 + 0, Math.round(p[1] * 1e6) / 1e6 + 0, Math.round(p[2] * 1e6) / 1e6 + 0];
+
+/** Whether anything but the point list and `exceptBody`'s centre of mass refers to the point. */
+function pointUsedElsewhere(model: Model, pointId: string, exceptBody: string): boolean {
+  const rest = { ...model, points: [], bodies: model.bodies.map((b) => (b.id === exceptBody ? { ...b, com: undefined, name: '' } : { ...b, name: '' })) };
+  return JSON.stringify(rest, (key, value: unknown) => (key === 'name' ? undefined : value)).includes(JSON.stringify(pointId));
+}
 
 /**
  * The model with the part's mass, centre of mass and inertia taken from its shapes. The centre of
- * mass becomes a point of its own (made the first time, moved after that), so no other point shifts.
+ * mass is a point of its own: the part's present centre-of-mass point is moved when nothing else uses
+ * it, otherwise a new one is made, so that no joint, rod or load shifts.
  */
 export function withMassFromShapes(model: Model, shapes: ShapeMeta[], bodyId: string): Model {
   const got = bodyMassFromShapes(shapes, bodyId);
   const body = model.bodies.find((b) => b.id === bodyId);
   if (!got || !body || bodyId === GROUND) return model;
   const pos = tidyPos(got.com);
-  // a centre-of-mass point made here before is recognised by its id and moved
-  const mine = body.com !== undefined && body.com.startsWith('com_') && model.points.some((p) => p.id === body.com) ? body.com : null;
+  const mine = body.com !== undefined && model.points.some((p) => p.id === body.com) && !pointUsedElsewhere(model, body.com, bodyId) ? body.com : null;
   const comId = mine ?? uid('com_', model.points.map((p) => p.id));
+  const taken = new Set(model.points.map((p) => p.name));
+  let label = `${body.name} centre of mass`;
+  if (taken.has(label)) label = `${body.name} centre of mass (from shapes)`;
+  for (let n = 2; taken.has(label); n++) label = `${body.name} centre of mass (from shapes ${n})`;
+  const same = (a: Vec3, b: Vec3) => a.every((v, i) => v === b[i]);
   const points = mine
-    ? model.points.map((p) => (p.id === comId ? { ...p, pos } : p))
-    : [...model.points, { id: comId, name: `${body.name} centre of mass`, pos }];
+    ? model.points.map((p) => (p.id === comId && !same(p.pos, pos) ? { ...p, pos } : p))
+    : [...model.points, { id: comId, name: label, pos }];
   // products that are rounding noise against the moments are zero
   const top = Math.max(got.inertia[0], got.inertia[1], got.inertia[2]);
   const inertia = got.inertia.map((v, i) => (i >= 3 && Math.abs(v) < 1e-9 * top ? 0 : round(v)));
@@ -107,6 +128,26 @@ export function withMassFromShapes(model: Model, shapes: ShapeMeta[], bodyId: st
     points,
     bodies: model.bodies.map((b) => (b.id === bodyId ? { ...b, mass: round(got.mass), com: comId, inertia: inertia.slice(3).every((v) => v === 0) ? inertia.slice(0, 3) : inertia } : b)),
   };
+}
+
+/** Whether the part's mass, centre of mass and inertia are what its shapes give now. */
+export function massInUse(model: Model, shapes: ShapeMeta[], bodyId: string): boolean {
+  const body = model.bodies.find((b) => b.id === bodyId);
+  if (!body || !bodyMassFromShapes(shapes, bodyId)) return false;
+  const next = withMassFromShapes(model, shapes, bodyId);
+  const after = next.bodies.find((b) => b.id === bodyId);
+  if (!after || JSON.stringify(after) !== JSON.stringify(body)) return false;
+  const before = model.points.find((p) => p.id === after.com);
+  const moved = next.points.find((p) => p.id === after.com);
+  return !!before && !!moved && before.pos.every((v, i) => v === moved.pos[i]);
+}
+
+/** A name for a new part that no part has yet. */
+export function freeBodyName(model: Model, name: string): string {
+  const taken = new Set(model.bodies.map((b) => b.name));
+  let label = name;
+  for (let n = 2; taken.has(label); n++) label = `${name} ${n}`;
+  return label;
 }
 
 /** The model with one more point at `pos`, and that point's id. */
@@ -123,7 +164,7 @@ export function withHinge(model: Model, name: string, body: string, point: strin
   const id = uid('j', model.joints.map((j) => j.id));
   return {
     ...model,
-    joints: [...model.joints, { id, name, type: 'revolute', bodyA: GROUND, bodyB: body, point, axis: tidyPos(axis) }],
+    joints: [...model.joints, { id, name, type: 'revolute', bodyA: GROUND, bodyB: body, point, axis: tidyDir(axis) }],
   };
 }
 

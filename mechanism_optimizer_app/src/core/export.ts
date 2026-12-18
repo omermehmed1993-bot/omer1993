@@ -459,6 +459,7 @@ function buildPlan(model: Model): Plan {
   const realMasses = moving.filter((b) => finiteNum(b.mass) && b.mass > 0).map((b) => b.mass);
   const placeholderMass = realMasses.length ? 1e-3 * Math.min(...realMasses) : 1e-3;
   const placeholders: string[] = [];
+  let anyEstimated = false;
   const massOf = (b: Body, frameRadius: number): { mass: number; com: Vec3; inertia: number[]; placeholder: boolean } => {
     const mid = origin.get(b.id) ?? [0, 0, 0];
     const real = finiteNum(b.mass) && b.mass > 0;
@@ -479,6 +480,7 @@ function buildPlan(model: Model): Plan {
     const need = Math.max(-ev[0], ev[2] - ev[0] - ev[1], 0);
     const estimated = !mp || mp.estimated || !real;
     let add = 0;
+    if (real && (!mp || mp.estimated)) anyEstimated = true;
     if (estimated) add = need + floor;
     else if (need > 0 || ev[0] <= 0) {
       add = need + floor;
@@ -818,7 +820,7 @@ function buildPlan(model: Model): Plan {
     note(
       "MuJoCo's loop and rod constraints give a little under load (they are set as stiff as MuJoCo allows at its default time step of 0.002 s). On parts with a stand-in mass large forces can still pull the constraints apart in a simulation: give those parts their real masses, or use a smaller time step, before simulating motion.",
     );
-  if (ordered.some((b) => !b.placeholder && !b.helper)) note('Inertia that the app estimates from the bars of a part (no inertia given) is exported with the thickness of the bars added, so MuJoCo accepts it.');
+  if (anyEstimated) note('Inertia that the app estimates from the bars of a part (no inertia given) is exported with the thickness of the bars added, so MuJoCo accepts it.');
   if (jointsIn.some((j) => j?.friction) || linksIn.some((l) => l?.friction)) note('Joint and bearing friction is not exported.');
   if (model.motion) note('The duration of the motion is not exported; the files hold the mechanism, not the motion.');
   for (const d of [model.sweep?.driver]) {

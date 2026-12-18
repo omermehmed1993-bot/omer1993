@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { CLEARANCE_KEY, PIVOT_TRIM, gapOfPair, suggestRelaxation, type Model, type SeriesInfo, type SweepResult, type TravelCheck } from '../core';
+import { CLEARANCE_KEY, MAX_STEPS, PIVOT_TRIM, gapOfPair, suggestRelaxation, type Model, type SeriesInfo, type SweepResult, type TravelCheck } from '../core';
 import { Num, OptionalNum, Pick, type Option } from './fields';
 import { fmt } from './format';
 import { LineChart } from './LineChart';
@@ -271,7 +271,7 @@ export function MotionPanel(props: {
             label="Number of steps"
             value={model.sweep.steps}
             min={1}
-            max={720}
+            max={MAX_STEPS}
             integer
             hint
             onChange={(steps) => update((m) => ({ ...m, sweep: { ...m.sweep, steps } }))}

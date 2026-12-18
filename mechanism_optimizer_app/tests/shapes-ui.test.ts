@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import { GROUND, armPreset, meshProperties, runSweep, validateModel, type Mesh, type Model } from '../src/core';
-import { bodyMassFromShapes, describeShape, featureText, shapeMass, withHinge, withMassFromShapes, withPoint } from '../src/ui/shapes';
+import { bodyMassFromShapes, describeShape, featureText, freeBodyName, hasMass, massInUse, shapeMass, withHinge, withMassFromShapes, withPoint } from '../src/ui/shapes';
 
 /** A box from (x0, y0, z0) to (x1, y1, z1) as twelve triangles. */
 function box(name: string, a: [number, number, number], b: [number, number, number]): Mesh {
@@ -38,19 +38,74 @@ describe('mass of a part from its shapes', () => {
     expect(res.steps.every((s) => s.ok && s.balanced)).toBe(true);
   });
 
-  test('doing it again moves the centre-of-mass point it made, and leaves a point of the user alone', () => {
-    const mesh = box('Arm block', [0, -20, -10], [600, 20, 10]);
-    const first = withMassFromShapes(armPreset(), [describeShape('s1', mesh, 'arm', 7850)], 'arm');
-    const count = first.points.length;
-    const longer = describeShape('s1', box('Arm block', [0, -20, -10], [800, 20, 10]), 'arm', 7850);
-    const second = withMassFromShapes(first, [longer], 'arm');
-    expect(second.points.length).toBe(count);
-    const arm = second.bodies.find((b) => b.id === 'arm')!;
-    expect(second.points.find((p) => p.id === arm.com)!.pos).toEqual([400, 0, 0]);
-    // the example's own centre-of-mass point was not moved the first time: a new one was made
-    const own = armPreset().bodies.find((b) => b.id === 'arm')!.com!;
-    expect(first.points.find((p) => p.id === own)!.pos).toEqual(armPreset().points.find((p) => p.id === own)!.pos);
-    expect(first.bodies.find((b) => b.id === 'arm')!.com).not.toBe(own);
+  test('the centre-of-mass point of the part is moved when nothing else uses it, and no second one appears', () => {
+    const mesh = box('Arm block', [0, -20, -10], [800, 20, 10]);
+    const before = armPreset();
+    const own = before.bodies.find((b) => b.id === 'arm')!.com!;
+    const after = withMassFromShapes(before, [describeShape('s1', mesh, 'arm', 7850)], 'arm');
+    expect(after.points.length).toBe(before.points.length);
+    expect(after.bodies.find((b) => b.id === 'arm')!.com).toBe(own);
+    expect(after.points.find((p) => p.id === own)!.pos).toEqual([400, 0, 0]);
+    expect(after.points.filter((p) => p.name === 'Arm centre of mass')).toHaveLength(1);
+  });
+
+  test('a centre-of-mass point that a load also acts at stays where it is: a new point is made, under a name of its own', () => {
+    const mesh = box('Arm block', [0, -20, -10], [800, 20, 10]);
+    const before = armPreset();
+    const own = before.bodies.find((b) => b.id === 'arm')!.com!;
+    before.loads.push({ ...before.loads[0], id: 'extra', name: 'Extra', point: own });
+    const first = withMassFromShapes(before, [describeShape('s1', mesh, 'arm', 7850)], 'arm');
+    expect(first.points.find((p) => p.id === own)!.pos).toEqual([300, 0, 0]);
+    const arm = first.bodies.find((b) => b.id === 'arm')!;
+    expect(arm.com).not.toBe(own);
+    const made = first.points.find((p) => p.id === arm.com)!;
+    expect(made.pos).toEqual([400, 0, 0]);
+    expect(made.name).toBe('Arm centre of mass (from shapes)');
+    // doing it again with another shape moves the point that was made
+    const second = withMassFromShapes(first, [describeShape('s1', box('Arm block', [0, -20, -10], [600, 20, 10]), 'arm', 7850)], 'arm');
+    expect(second.points.length).toBe(first.points.length);
+    expect(second.points.find((p) => p.id === arm.com)!.pos).toEqual([300, 0, 0]);
+  });
+
+  test('"in use" is true only while mass, centre and inertia are all what the shapes give', () => {
+    const shapes = [describeShape('s1', box('Arm block', [0, -20, -10], [600, 20, 10]), 'arm', 7850)];
+    const before = armPreset();
+    expect(massInUse(before, shapes, 'arm')).toBe(false);
+    const after = withMassFromShapes(before, shapes, 'arm');
+    expect(massInUse(after, shapes, 'arm')).toBe(true);
+    const arm = after.bodies.find((b) => b.id === 'arm')!;
+    const edit = (change: (m: Model) => void): Model => {
+      const copy = JSON.parse(JSON.stringify(after)) as Model;
+      change(copy);
+      return copy;
+    };
+    expect(massInUse(edit((m) => (m.bodies.find((b) => b.id === 'arm')!.inertia![0] = 0.5)), shapes, 'arm')).toBe(false);
+    expect(massInUse(edit((m) => (m.points.find((p) => p.id === arm.com)!.pos[0] = 100)), shapes, 'arm')).toBe(false);
+    expect(massInUse(edit((m) => (m.bodies.find((b) => b.id === 'arm')!.mass = 1)), shapes, 'arm')).toBe(false);
+    expect(massInUse(after, [{ ...shapes[0], density: 2700 }], 'arm')).toBe(false);
+  });
+
+  test('a surface that is not closed gives no mass', () => {
+    // a 50 x 40 x 30 box without its lid: the two triangles at z = 30 are missing
+    const full = box('Tray', [0, 0, 0], [50, 40, 30]);
+    const open: Mesh = { ...full, indices: Uint32Array.from([...full.indices].filter((_, i) => i < 6 || i >= 12)) };
+    const tray = describeShape('s1', open, 'arm', 2700);
+    expect(tray.closed).toBe(false);
+    expect(tray.openEdges).toBe(4);
+    expect(hasMass(tray)).toBe(false);
+    expect(bodyMassFromShapes([tray], 'arm')).toBeNull();
+    expect(withMassFromShapes(armPreset(), [tray], 'arm')).toEqual(armPreset());
+    // beside a closed shape it is left out, the closed one counts
+    const block = describeShape('s2', box('Block', [0, 0, 0], [10, 10, 10]), 'arm', 1000);
+    expect(bodyMassFromShapes([tray, block], 'arm')!.mass).toBeCloseTo(0.001, 12);
+  });
+
+  test('a new part gets a name no part has yet', () => {
+    const m = armPreset();
+    expect(freeBodyName(m, 'plate')).toBe('plate');
+    expect(freeBodyName(m, 'Arm')).toBe('Arm 2');
+    m.bodies.push({ id: 'x', name: 'Arm 2', mass: 0 });
+    expect(freeBodyName(m, 'Arm')).toBe('Arm 3');
   });
 
   test('two shapes on one part add up; a shape on another part or on Ground is left out', () => {
