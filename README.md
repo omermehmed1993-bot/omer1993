@@ -144,3 +144,11 @@ with one set of curves per flight condition (Z) in the MM1D table.
 external gear pump (housing + two spur gears). It extracts the gear parameters,
 tooth space volumes, port areas, trapped volume and clearances, and writes them
 as Amesim tables. See [gear_pump_cad_app/README.md](gear_pump_cad_app/README.md).
+
+## Mechanism point optimizer (browser app)
+
+`mechanism_optimizer_app/` holds a browser tool for robot mechanisms. You enter
+3D points, bodies, joints, rods, actuators and loads; it moves the mechanism
+through a range of motion, reports actuator forces and joint reactions, and
+optimizes chosen point positions. See
+[mechanism_optimizer_app/README.md](mechanism_optimizer_app/README.md).
